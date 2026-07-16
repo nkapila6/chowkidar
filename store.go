@@ -383,15 +383,36 @@ func (s *Store) StartPersistLoop(ctx context.Context) {
 	}
 }
 
-// StartExpiryLoop removes dead claims and persists when changes happen.
-func (s *Store) StartExpiryLoop(ctx context.Context, interval time.Duration) {
+// PruneAgents removes agents whose last_seen is older than maxAge seconds.
+// Returns the list of pruned agent IDs. Must be called under the write lock.
+func (s *Store) PruneAgents(maxAge float64) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutoff := now() - maxAge
+	var pruned []string
+	for id, a := range s.Agents {
+		if a.LastSeen < cutoff {
+			pruned = append(pruned, id)
+			delete(s.Agents, id)
+			idle := now() - a.LastSeen
+			s.logEvent(id, "", "prune", fmt.Sprintf("idle %.0fs", idle))
+			s.dirty = true
+		}
+	}
+	return pruned
+}
+
+// StartExpiryLoop removes dead claims and stale agents, then persists when changes happen.
+func (s *Store) StartExpiryLoop(ctx context.Context, interval time.Duration, maxAgentAge float64) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			expired := s.ExpireJobs()
-			if len(expired) > 0 {
+			pruned := s.PruneAgents(maxAgentAge)
+			if len(expired) > 0 || len(pruned) > 0 {
 				_ = s.Persist()
 			}
 		case <-ctx.Done():

@@ -72,7 +72,7 @@ func usage() string {
 	return `chowkidar - agent job board
 
 Subcommands:
-  serve [--host 127.0.0.1] [--port 8765] [--db PATH]
+  serve [--host 127.0.0.1] [--port 8765] [--db PATH] [--max-age 1800]
         Start the registry server.
   register <agent_id> [--label ...] [--server URL]
         Register an agent.
@@ -138,12 +138,14 @@ func cmdServe(args []string) {
 	host := fs.String("host", "127.0.0.1", "listen host")
 	port := fs.Int("port", defaultPort, "listen port")
 	db := fs.String("db", "~/.chowkidar/state.json", "state file path")
+	maxAge := fs.Float64("max-age", 1800, "max agent idle age in seconds before pruning")
 	_, _ = parseCommand(fs, args)
 
 	cfg := ServerConfig{
 		Host:   *host,
 		Port:   *port,
 		DBPath: expandPath(*db),
+		MaxAge: *maxAge,
 	}
 	if err := RunServer(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "server error:", err)

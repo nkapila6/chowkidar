@@ -37,6 +37,7 @@ func renderDashboard(store *Store) string {
 		.kind-expire { background: #4a1a1a; color: #ff9b9b; }
 		.kind-register { background: #3a3a4a; color: #b0b0b0; }
 		.kind-heartbeat { background: #4a3b12; color: #f5c542; }
+		.kind-prune { background: #5a3a1a; color: #e67e22; }
 		.empty { color: #888; font-style: italic; }
 	</style>`
 

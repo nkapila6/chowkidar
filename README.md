@@ -13,6 +13,7 @@ Agents ask the board before they touch a resource. If the resource is free, the 
 - Single long-running HTTP server on `127.0.0.1:8765`.
 - In-memory state guarded by a mutex, with periodic JSON persistence to `~/.chowkidar/state.json`.
 - Jobs auto-expire via a sweeper goroutine; heartbeats extend TTL.
+- Idle agents are pruned after 30 min (configurable via `--max-age` on serve).
 - Zero dependencies: standard library only, no CGO, no SQLite.
 
 ## Install

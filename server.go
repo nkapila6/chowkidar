@@ -20,6 +20,7 @@ type ServerConfig struct {
 	Host   string
 	Port   int
 	DBPath string
+	MaxAge float64
 }
 
 // Server wraps the HTTP router and the store.
@@ -216,7 +217,7 @@ func RunServer(cfg ServerConfig) error {
 	defer cancel()
 
 	go store.StartPersistLoop(ctx)
-	go store.StartExpiryLoop(ctx, 5*time.Second)
+	go store.StartExpiryLoop(ctx, 5*time.Second, cfg.MaxAge)
 
 	// Persist after any crash recovery is loaded.
 	_ = store.Persist()
