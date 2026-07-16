@@ -1,9 +1,10 @@
-package main
+package chowkidar
 
 import (
 	"fmt"
 	"html"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -67,11 +68,11 @@ func renderDashboard(store *Store, staleSec float64) string {
 	<h1>chowkidar</h1>
 	<h3>` + html.EscapeString(subtitle) + `</h3>
 
-	<h2>` + fmt.Sprintf("%d active jobs", len(jobs)) + `</h2>
-` + renderJobs(jobs, agents, staleSec) + `
+	<h2>` + fmt.Sprintf("%d active jobs across %d projects", len(jobs), len(projects)) + `</h2>
+` + renderJobsByProject(jobs, agents, staleSec) + `
 
 	<h2>recently completed</h2>
-` + renderDone(done) + `
+` + renderDoneByProject(done, 20) + `
 
 	<h2>agents</h2>
 ` + renderAgents(agents) + `
@@ -83,7 +84,7 @@ func renderDashboard(store *Store, staleSec float64) string {
 	return buf
 }
 
-func renderJobs(jobs []*Job, agents []*Agent, staleSec float64) string {
+func renderJobsByProject(jobs []*Job, agents []*Agent, staleSec float64) string {
 	if len(jobs) == 0 {
 		return `<p class="empty">(no active jobs)</p>`
 	}
@@ -92,37 +93,73 @@ func renderJobs(jobs []*Job, agents []*Agent, staleSec float64) string {
 		agentLabels[a.AgentID] = a.SessionLabel
 	}
 
-	buf := `<table>
-<tr><th>Project</th><th>Resource</th><th>Holder</th><th>PID</th><th>Claimed</th><th>Last Seen</th></tr>`
+	// Group by project.
+	byProject := make(map[string][]*Job)
 	for _, j := range jobs {
-		label := agentLabels[j.AgentID]
-		holder := html.EscapeString(j.AgentID)
-		if label != "" {
-			holder += fmt.Sprintf(" <span class=\"muted\">(%s)</span>", html.EscapeString(label))
-		}
-		lsClass := "muted"
-		if staleSec > 0 && time.Since(time.Unix(0, int64(j.LastSeen*1e9))).Seconds() > staleSec*0.75 {
-			lsClass = "warn"
-		}
-		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td class=\"muted\">%s</td><td class=\"%s\">%s</td></tr>",
-			html.EscapeString(j.Project), html.EscapeString(j.Resource), holder, j.PID, relTime(j.ClaimedAt), lsClass, relTime(j.LastSeen))
+		byProject[j.Project] = append(byProject[j.Project], j)
 	}
-	buf += `</table>`
-	return buf
+
+	// Sort project names.
+	projects := make([]string, 0, len(byProject))
+	for p := range byProject {
+		projects = append(projects, p)
+	}
+	sort.Strings(projects)
+
+	var buf strings.Builder
+	for _, p := range projects {
+		group := byProject[p]
+		buf.WriteString(fmt.Sprintf("<h2>%s (%d active jobs)</h2>\n", html.EscapeString(p), len(group)))
+		buf.WriteString(`<table>
+<tr><th>Resource</th><th>Holder</th><th>PID</th><th>Claimed</th><th>Last Seen</th></tr>`)
+		for _, j := range group {
+			label := agentLabels[j.AgentID]
+			holder := html.EscapeString(j.AgentID)
+			if label != "" {
+				holder += fmt.Sprintf(" <span class=\"muted\">(%s)</span>", html.EscapeString(label))
+			}
+			lsClass := "muted"
+			if staleSec > 0 && time.Since(time.Unix(0, int64(j.LastSeen*1e9))).Seconds() > staleSec*0.75 {
+				lsClass = "warn"
+			}
+			buf.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%d</td><td class=\"muted\">%s</td><td class=\"%s\">%s</td></tr>",
+				html.EscapeString(j.Resource), holder, j.PID, RelTime(j.ClaimedAt), lsClass, RelTime(j.LastSeen)))
+		}
+		buf.WriteString(`</table>`)
+	}
+	return buf.String()
 }
 
-func renderDone(done []DoneTask) string {
+func renderDoneByProject(done []DoneTask, limit int) string {
 	if len(done) == 0 {
 		return `<p class="empty">(no completed tasks yet)</p>`
 	}
-	buf := `<table>
-<tr><th>Project</th><th>Resource</th><th>Agent</th><th>Finished</th><th>Duration</th><th>Note</th></tr>`
+	// Group by project.
+	byProject := make(map[string][]DoneTask)
 	for _, d := range done {
-		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td><td>%s</td></tr>",
-			html.EscapeString(d.Project), html.EscapeString(d.Resource), html.EscapeString(d.AgentID), relTime(d.FinishedAt), formatDuration(d.DurationSec), html.EscapeString(d.Note))
+		byProject[d.Project] = append(byProject[d.Project], d)
 	}
-	buf += `</table>`
-	return buf
+
+	// Sort project names.
+	projects := make([]string, 0, len(byProject))
+	for p := range byProject {
+		projects = append(projects, p)
+	}
+	sort.Strings(projects)
+
+	var buf strings.Builder
+	for _, p := range projects {
+		group := byProject[p]
+		buf.WriteString(fmt.Sprintf("<h3>%s (%d completed)</h3>\n", html.EscapeString(p), len(group)))
+		buf.WriteString(`<table>
+<tr><th>Resource</th><th>Agent</th><th>Finished</th><th>Duration</th><th>Note</th></tr>`)
+		for _, d := range group {
+			buf.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td><td>%s</td></tr>",
+				html.EscapeString(d.Resource), html.EscapeString(d.AgentID), RelTime(d.FinishedAt), FormatDuration(d.DurationSec), html.EscapeString(d.Note)))
+		}
+		buf.WriteString(`</table>`)
+	}
+	return buf.String()
 }
 
 func renderAgents(agents []*Agent) string {
@@ -133,7 +170,7 @@ func renderAgents(agents []*Agent) string {
 <tr><th>Agent</th><th>Label</th><th>Last Seen</th></tr>`
 	for _, a := range agents {
 		buf += fmt.Sprintf("<tr><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td></tr>",
-			html.EscapeString(a.AgentID), html.EscapeString(a.SessionLabel), relTime(a.LastSeen))
+			html.EscapeString(a.AgentID), html.EscapeString(a.SessionLabel), RelTime(a.LastSeen))
 	}
 	buf += `</table>`
 	return buf
@@ -148,14 +185,14 @@ func renderEvents(events []Event) string {
 	for _, e := range events {
 		cls := "kind-" + e.Kind
 		buf += fmt.Sprintf("<tr><td class=\"muted\">%s</td><td><span class=\"kind %s\">%s</span></td><td>%s</td><td>%s</td><td>%s</td></tr>",
-			relTime(e.TS), cls, html.EscapeString(e.Kind), html.EscapeString(e.AgentID), html.EscapeString(e.Resource), html.EscapeString(e.Detail))
+			RelTime(e.TS), cls, html.EscapeString(e.Kind), html.EscapeString(e.AgentID), html.EscapeString(e.Resource), html.EscapeString(e.Detail))
 	}
 	buf += `</table>`
 	return buf
 }
 
-// relTime converts a timestamp to a human-friendly relative past string.
-func relTime(ts float64) string {
+// RelTime converts a timestamp to a human-friendly relative past string.
+func RelTime(ts float64) string {
 	d := time.Since(time.Unix(0, int64(ts*1e9)))
 	if d < 5*time.Second {
 		return "just now"
@@ -172,8 +209,8 @@ func relTime(ts float64) string {
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 }
 
-// relFuture converts a timestamp to a human-friendly remaining time string.
-func relFuture(ts float64) string {
+// RelFuture converts a timestamp to a human-friendly remaining time string.
+func RelFuture(ts float64) string {
 	d := time.Until(time.Unix(0, int64(ts*1e9)))
 	if d < 0 {
 		return "expired"
@@ -190,7 +227,7 @@ func relFuture(ts float64) string {
 	return fmt.Sprintf("%dd left", int(d.Hours()/24))
 }
 
-func formatDuration(secs float64) string {
+func FormatDuration(secs float64) string {
 	d := time.Duration(secs * float64(time.Second))
 	mins := int(d.Minutes())
 	rem := int(d.Seconds()) % 60

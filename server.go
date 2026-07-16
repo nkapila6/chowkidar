@@ -1,4 +1,4 @@
-package main
+package chowkidar
 
 import (
 	"context"
@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -283,6 +284,15 @@ func (srv *Server) handleListDone(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, done)
 }
 
+// DefaultDBPath returns ~/.chowkidar/state.json.
+func DefaultDBPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	return filepath.Join(home, ".chowkidar", "state.json")
+}
+
 // RunServer starts the HTTP server and blocks until shutdown.
 func RunServer(cfg ServerConfig) error {
 	if cfg.Host == "" {
@@ -292,7 +302,7 @@ func RunServer(cfg ServerConfig) error {
 		cfg.Port = 8765
 	}
 	if cfg.DBPath == "" {
-		cfg.DBPath = defaultDBPath()
+		cfg.DBPath = DefaultDBPath()
 	}
 	if cfg.StaleSec <= 0 {
 		cfg.StaleSec = 900
