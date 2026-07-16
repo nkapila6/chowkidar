@@ -190,6 +190,35 @@ func (s *Store) ReleaseJob(resource, agentID string) bool {
 	return true
 }
 
+// RemoveJob force-removes a job regardless of holder. Returns true if one existed.
+func (s *Store) RemoveJob(resource string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	job, ok := s.Jobs[resource]
+	if !ok {
+		return false
+	}
+	delete(s.Jobs, resource)
+	s.logEvent(job.AgentID, resource, "release", "forced")
+	s.dirty = true
+	return true
+}
+
+// ClearJobs removes all jobs. Returns the count removed.
+func (s *Store) ClearJobs() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n := len(s.Jobs)
+	for res, job := range s.Jobs {
+		s.logEvent(job.AgentID, res, "release", "cleared")
+	}
+	s.Jobs = make(map[string]*Job)
+	s.dirty = true
+	return n
+}
+
 // GetJob returns a job by resource, even if expired. Caller decides meaning.
 func (s *Store) GetJob(resource string) *Job {
 	s.mu.RLock()

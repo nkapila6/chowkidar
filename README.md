@@ -10,10 +10,10 @@ Agents ask the board before they touch a resource. If the resource is free, the 
 
 ## How it works
 
-- Single long-running HTTP server on `127.0.0.1:8765`.
-- In-memory state guarded by a mutex, with periodic JSON persistence to `~/.chowkidar/state.json`.
-- Jobs auto-expire via a sweeper goroutine; heartbeats extend TTL.
-- Idle agents are pruned after 30 min (configurable via `--max-age` on serve).
+- One server per repo, started from the repo root.
+- In-memory state guarded by a mutex, with periodic JSON persistence to `.chowkidar/state.json` in the current working directory.
+- Jobs do NOT auto-expire by default. Use `--sweep` to enable the sweeper goroutine.
+- Manual cleanup via `ck rm`, `ck clear`, `ck prune`.
 - Zero dependencies: standard library only, no CGO, no SQLite.
 
 ## Install
@@ -30,13 +30,15 @@ go build -o ck .
 
 ## Usage
 
-Start the server:
+Start the server from your repo root:
 
 ```
 ck serve --port 8765
 ```
 
-From any agent:
+This creates `.chowkidar/state.json` and `.chowkidar/endpoint` in the current directory. The endpoint file lets CLI commands auto-discover the server URL.
+
+From any agent (in the same directory):
 
 ```
 # claim a resource
@@ -57,8 +59,29 @@ If `--as` is omitted on `claim`, `ck` generates an agent id like `agent-a1b2c3d4
 ## Config
 
 - `CHOWKIDAR_URL` overrides the default server URL.
-- State lives at `~/.chowkidar/state.json`.
+- `--server URL` flag on any CLI command overrides all other discovery.
+- `.chowkidar/endpoint` file in the cwd is auto-discovered (written by `serve`, removed on clean shutdown).
 - Default port is 8765.
+
+## State
+
+State is stored at `.chowkidar/state.json` relative to where the server was started (repo-wise, not global). Add `.chowkidar/` to your project's `.gitignore`.
+
+## Cleanup
+
+By default, jobs and agents persist until explicitly removed. No auto-expiry runs.
+
+- `ck rm <resource>` - force-remove a job regardless of who holds it.
+- `ck clear` - remove all jobs.
+- `ck prune [--max-age 1800]` - manually prune idle agents.
+
+To enable automatic expiry, start the server with `--sweep`:
+
+```
+ck serve --port 8765 --sweep --max-age 1800
+```
+
+With `--sweep`, expired jobs are removed and idle agents are pruned every 5 seconds.
 
 ## CLI
 
@@ -71,3 +94,6 @@ If `--as` is omitted on `claim`, `ck` generates an agent id like `agent-a1b2c3d4
 - `ck ls` - list active jobs.
 - `ck agents` - list registered agents.
 - `ck events` - show the audit log.
+- `ck rm` - force-remove a job.
+- `ck clear` - remove all jobs.
+- `ck prune` - manually prune idle agents.

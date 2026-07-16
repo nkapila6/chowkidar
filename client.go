@@ -182,6 +182,48 @@ func (c *Client) ListAgents() ([]*Agent, error) {
 	return out, nil
 }
 
+// RemoveJob force-removes a job regardless of holder.
+func (c *Client) RemoveJob(resource string) (bool, error) {
+	var out struct {
+		Removed bool `json:"removed"`
+	}
+	_, _, err := c.do("DELETE", "/api/jobs/"+resource, nil, &out)
+	if err != nil {
+		return false, err
+	}
+	return out.Removed, nil
+}
+
+// ClearJobs removes all jobs and returns the count.
+func (c *Client) ClearJobs() (int, error) {
+	var out struct {
+		Cleared int `json:"cleared"`
+	}
+	_, _, err := c.do("POST", "/api/jobs/clear", nil, &out)
+	if err != nil {
+		return 0, err
+	}
+	return out.Cleared, nil
+}
+
+// PruneResult holds the result of a prune operation.
+type PruneResult struct {
+	Pruned int      `json:"pruned"`
+	Agents []string `json:"agents"`
+}
+
+// PruneAgents manually prunes idle agents.
+func (c *Client) PruneAgents(maxAge float64) (*PruneResult, error) {
+	var out PruneResult
+	_, _, err := c.do("POST", "/api/agents/prune", map[string]float64{
+		"max_age": maxAge,
+	}, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ListEvents returns recent events.
 func (c *Client) ListEvents(limit int) ([]Event, error) {
 	u := fmt.Sprintf("/api/events?limit=%s", strconv.Itoa(limit))

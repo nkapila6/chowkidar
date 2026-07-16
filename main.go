@@ -52,11 +52,82 @@ func expandPath(p string) string {
 	return p
 }
 
-func serverURL() string {
+// resolveServerURL implements endpoint discovery resolution order:
+// 1. explicit flag value (non-empty)
+// 2. CHOWKIDAR_URL env var
+// 3. .chowkidar/endpoint file in cwd
+// 4. default http://127.0.0.1:8765
+func resolveServerURL(explicitFlag string) string {
+	if explicitFlag != "" {
+		return explicitFlag
+	}
 	if v := os.Getenv("CHOWKIDAR_URL"); v != "" {
 		return v
 	}
+	if data, err := os.ReadFile(".chowkidar/endpoint"); err == nil {
+		url := strings.TrimSpace(string(data))
+		if url != "" {
+			return url
+		}
+	}
 	return "http://127.0.0.1:8765"
+}
+
+func cmdRm(args []string) {
+	fs := flag.NewFlagSet("rm", flag.ExitOnError)
+	server := fs.String("server", "", "server URL")
+	pos, _ := parseCommand(fs, args)
+	*server = resolveServerURL(*server)
+
+	if len(pos) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: ck rm <resource>")
+		os.Exit(2)
+	}
+	c := NewClient(*server)
+	removed, err := c.RemoveJob(pos[0])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	if removed {
+		fmt.Println("removed:", pos[0])
+	} else {
+		fmt.Println("not found:", pos[0])
+	}
+}
+
+func cmdClear(args []string) {
+	fs := flag.NewFlagSet("clear", flag.ExitOnError)
+	server := fs.String("server", "", "server URL")
+	_, _ = parseCommand(fs, args)
+	*server = resolveServerURL(*server)
+
+	c := NewClient(*server)
+	n, err := c.ClearJobs()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("cleared: %d jobs\n", n)
+}
+
+func cmdPrune(args []string) {
+	fs := flag.NewFlagSet("prune", flag.ExitOnError)
+	maxAge := fs.Float64("max-age", 1800, "max agent idle age in seconds")
+	server := fs.String("server", "", "server URL")
+	_, _ = parseCommand(fs, args)
+	*server = resolveServerURL(*server)
+
+	c := NewClient(*server)
+	result, err := c.PruneAgents(*maxAge)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("pruned: %d agents\n", result.Pruned)
+	for _, id := range result.Agents {
+		fmt.Println(" ", id)
+	}
 }
 
 func genAgentID() string {
@@ -72,8 +143,8 @@ func usage() string {
 	return `chowkidar - agent job board
 
 Subcommands:
-  serve [--host 127.0.0.1] [--port 8765] [--db PATH] [--max-age 1800]
-        Start the registry server.
+  serve [--host 127.0.0.1] [--port 8765] [--db PATH] [--sweep] [--max-age 1800]
+        Start the registry server. --sweep enables auto-expiry (off by default).
   register <agent_id> [--label ...] [--server URL]
         Register an agent.
   claim <resource> [--as <agent_id>] [--ttl 600] [--server URL]
@@ -90,9 +161,16 @@ Subcommands:
         List registered agents.
   events [--limit 100] [--server URL]
         Show recent event log.
+  rm <resource> [--server URL]
+        Force-remove a job regardless of holder.
+  clear [--server URL]
+        Remove all jobs.
+  prune [--max-age 1800] [--server URL]
+        Manually prune idle agents.
 
 Config:
   CHOWKIDAR_URL   Server URL (default http://127.0.0.1:8765).
+  .chowkidar/endpoint  Auto-discovered server URL (written by serve).
 `
 }
 
@@ -127,6 +205,12 @@ func main() {
 		cmdAgents(os.Args[2:])
 	case "events":
 		cmdEvents(os.Args[2:])
+	case "rm":
+		cmdRm(os.Args[2:])
+	case "clear":
+		cmdClear(os.Args[2:])
+	case "prune":
+		cmdPrune(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n\n%s", sub, usage())
 		os.Exit(2)
@@ -137,15 +221,17 @@ func cmdServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	host := fs.String("host", "127.0.0.1", "listen host")
 	port := fs.Int("port", defaultPort, "listen port")
-	db := fs.String("db", "~/.chowkidar/state.json", "state file path")
-	maxAge := fs.Float64("max-age", 1800, "max agent idle age in seconds before pruning")
+	db := fs.String("db", ".chowkidar/state.json", "state file path (relative to cwd)")
+	sweep := fs.Bool("sweep", false, "enable auto-expiry sweeper goroutine")
+	maxAge := fs.Float64("max-age", 1800, "max agent idle age in seconds (only with --sweep)")
 	_, _ = parseCommand(fs, args)
 
 	cfg := ServerConfig{
 		Host:   *host,
 		Port:   *port,
-		DBPath: expandPath(*db),
+		DBPath: *db,
 		MaxAge: *maxAge,
+		Sweep:  *sweep,
 	}
 	if err := RunServer(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "server error:", err)
@@ -156,8 +242,9 @@ func cmdServe(args []string) {
 func cmdRegister(args []string) {
 	fs := flag.NewFlagSet("register", flag.ExitOnError)
 	label := fs.String("label", "", "session label")
-	server := fs.String("server", serverURL(), "server URL")
+	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
+	*server = resolveServerURL(*server)
 
 	if len(pos) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ck register <agent_id>")
@@ -176,8 +263,9 @@ func cmdClaim(args []string) {
 	fs := flag.NewFlagSet("claim", flag.ExitOnError)
 	as := fs.String("as", "", "agent id")
 	ttl := fs.Float64("ttl", 600, "claim TTL in seconds")
-	server := fs.String("server", serverURL(), "server URL")
+	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
+	*server = resolveServerURL(*server)
 
 	if len(pos) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ck claim <resource> [--as <agent_id>] [--ttl 600]")
@@ -243,8 +331,9 @@ func cmdHeartbeat(args []string) {
 	fs := flag.NewFlagSet("heartbeat", flag.ExitOnError)
 	as := fs.String("as", "", "agent id")
 	ttl := fs.Float64("ttl", 600, "heartbeat TTL in seconds")
-	server := fs.String("server", serverURL(), "server URL")
+	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
+	*server = resolveServerURL(*server)
 
 	if len(pos) < 1 || *as == "" {
 		fmt.Fprintln(os.Stderr, "usage: ck heartbeat <resource> --as <agent_id>")
@@ -261,8 +350,9 @@ func cmdHeartbeat(args []string) {
 func cmdRelease(args []string) {
 	fs := flag.NewFlagSet("release", flag.ExitOnError)
 	as := fs.String("as", "", "agent id")
-	server := fs.String("server", serverURL(), "server URL")
+	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
+	*server = resolveServerURL(*server)
 
 	if len(pos) < 1 || *as == "" {
 		fmt.Fprintln(os.Stderr, "usage: ck release <resource> --as <agent_id>")
@@ -278,8 +368,9 @@ func cmdRelease(args []string) {
 
 func cmdWho(args []string) {
 	fs := flag.NewFlagSet("who", flag.ExitOnError)
-	server := fs.String("server", serverURL(), "server URL")
+	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
+	*server = resolveServerURL(*server)
 
 	if len(pos) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ck who <resource>")
@@ -312,8 +403,9 @@ func cmdWho(args []string) {
 
 func cmdList(args []string) {
 	fs := flag.NewFlagSet("ls", flag.ExitOnError)
-	server := fs.String("server", serverURL(), "server URL")
+	server := fs.String("server", "", "server URL")
 	_, _ = parseCommand(fs, args)
+	*server = resolveServerURL(*server)
 
 	c := NewClient(*server)
 	jobs, err := c.ListJobs()
@@ -346,8 +438,9 @@ func cmdList(args []string) {
 
 func cmdAgents(args []string) {
 	fs := flag.NewFlagSet("agents", flag.ExitOnError)
-	server := fs.String("server", serverURL(), "server URL")
+	server := fs.String("server", "", "server URL")
 	_, _ = parseCommand(fs, args)
+	*server = resolveServerURL(*server)
 
 	c := NewClient(*server)
 	agents, err := c.ListAgents()
@@ -371,8 +464,9 @@ func cmdAgents(args []string) {
 func cmdEvents(args []string) {
 	fs := flag.NewFlagSet("events", flag.ExitOnError)
 	limit := fs.Int("limit", 100, "event count")
-	server := fs.String("server", serverURL(), "server URL")
+	server := fs.String("server", "", "server URL")
 	_, _ = parseCommand(fs, args)
+	*server = resolveServerURL(*server)
 
 	c := NewClient(*server)
 	events, err := c.ListEvents(*limit)

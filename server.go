@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -21,6 +20,7 @@ type ServerConfig struct {
 	Port   int
 	DBPath string
 	MaxAge float64
+	Sweep  bool
 }
 
 // Server wraps the HTTP router and the store.
@@ -46,6 +46,9 @@ func (srv *Server) router() *http.ServeMux {
 	mux.HandleFunc("GET /api/jobs/{resource}", srv.handleGetJob)
 	mux.HandleFunc("GET /api/agents", srv.handleListAgents)
 	mux.HandleFunc("GET /api/events", srv.handleListEvents)
+	mux.HandleFunc("DELETE /api/jobs/{resource}", srv.handleRemoveJob)
+	mux.HandleFunc("POST /api/jobs/clear", srv.handleClearJobs)
+	mux.HandleFunc("POST /api/agents/prune", srv.handlePruneAgents)
 	return mux
 }
 
@@ -195,6 +198,38 @@ func (srv *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, events)
 }
 
+func (srv *Server) handleRemoveJob(w http.ResponseWriter, r *http.Request) {
+	res := r.PathValue("resource")
+	ok := srv.store.RemoveJob(res)
+	_ = srv.store.Persist()
+	writeJSON(w, http.StatusOK, map[string]bool{"removed": ok})
+}
+
+func (srv *Server) handleClearJobs(w http.ResponseWriter, r *http.Request) {
+	n := srv.store.ClearJobs()
+	_ = srv.store.Persist()
+	writeJSON(w, http.StatusOK, map[string]int{"cleared": n})
+}
+
+func (srv *Server) handlePruneAgents(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		MaxAge float64 `json:"max_age"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if body.MaxAge < 0 {
+		body.MaxAge = 1800
+	}
+	pruned := srv.store.PruneAgents(body.MaxAge)
+	_ = srv.store.Persist()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pruned": len(pruned),
+		"agents": pruned,
+	})
+}
+
 // RunServer starts the HTTP server and blocks until shutdown.
 func RunServer(cfg ServerConfig) error {
 	if cfg.Host == "" {
@@ -204,8 +239,7 @@ func RunServer(cfg ServerConfig) error {
 		cfg.Port = 8765
 	}
 	if cfg.DBPath == "" {
-		home, _ := os.UserHomeDir()
-		cfg.DBPath = filepath.Join(home, ".chowkidar", "state.json")
+		cfg.DBPath = ".chowkidar/state.json"
 	}
 
 	store, err := NewStore(cfg.DBPath)
@@ -217,7 +251,9 @@ func RunServer(cfg ServerConfig) error {
 	defer cancel()
 
 	go store.StartPersistLoop(ctx)
-	go store.StartExpiryLoop(ctx, 5*time.Second, cfg.MaxAge)
+	if cfg.Sweep {
+		go store.StartExpiryLoop(ctx, 5*time.Second, cfg.MaxAge)
+	}
 
 	// Persist after any crash recovery is loaded.
 	_ = store.Persist()
@@ -234,7 +270,12 @@ func RunServer(cfg ServerConfig) error {
 		done <- server.ListenAndServe()
 	}()
 
-	fmt.Printf("chowkidar serving on http://%s\n", addr)
+	// Write endpoint file for auto-discovery.
+	endpointURL := fmt.Sprintf("http://%s", addr)
+	_ = os.MkdirAll(".chowkidar", 0o755)
+	_ = os.WriteFile(".chowkidar/endpoint", []byte(endpointURL+"\n"), 0o644)
+
+	fmt.Printf("chowkidar serving on %s\n", endpointURL)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -246,6 +287,8 @@ func RunServer(cfg ServerConfig) error {
 		defer shutdownCancel()
 		_ = server.Shutdown(shutdownCtx)
 		_ = store.Persist()
+		// Remove endpoint file on clean shutdown.
+		os.Remove(".chowkidar/endpoint")
 	case err := <-done:
 		if err != nil && err != http.ErrServerClosed {
 			return err
