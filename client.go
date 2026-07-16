@@ -1,0 +1,194 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ConflictError signals that a resource is already held by someone else.
+type ConflictError struct {
+	Holder *Job
+	Agent  *Agent
+}
+
+func (e *ConflictError) Error() string {
+	if e.Agent != nil {
+		return fmt.Sprintf("resource busy: held by %s (%s)", e.Agent.AgentID, e.Agent.SessionLabel)
+	}
+	return fmt.Sprintf("resource busy: held by %s", e.Holder.AgentID)
+}
+
+// Client talks to the chowkidar HTTP server.
+type Client struct {
+	BaseURL string
+	HTTP    *http.Client
+}
+
+// NewClient creates a client with a default timeout.
+func NewClient(baseURL string) *Client {
+	return &Client{
+		BaseURL: strings.TrimRight(baseURL, "/"),
+		HTTP:    &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+func (c *Client) do(method, path string, body any, out any) (*http.Response, []byte, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, nil, err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+
+	u := c.BaseURL + path
+	req, err := http.NewRequest(method, u, bodyReader)
+	if err != nil {
+		return nil, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp, nil, err
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp, data, fmt.Errorf("%s: %d: %s", path, resp.StatusCode, string(data))
+	}
+
+	if out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			return resp, data, err
+		}
+	}
+	return resp, data, nil
+}
+
+// Register tells the server an agent exists.
+func (c *Client) Register(agentID, sessionLabel string) (*Agent, error) {
+	var out Agent
+	_, _, err := c.do("POST", "/api/agents/register", map[string]string{
+		"agent_id":      agentID,
+		"session_label": sessionLabel,
+	}, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Claim tries to take ownership of a resource.
+func (c *Client) Claim(resource, agentID string, ttlSec float64) (*Job, error) {
+	var out Job
+	resp, data, err := c.do("POST", "/api/jobs/claim", map[string]any{
+		"resource": resource,
+		"agent_id": agentID,
+		"ttl_sec":  ttlSec,
+	}, &out)
+	if err == nil {
+		return &out, nil
+	}
+	if resp != nil && resp.StatusCode == http.StatusConflict {
+		var conflict struct {
+			Error  string `json:"error"`
+			Holder *Job   `json:"holder"`
+			Agent  *Agent `json:"agent"`
+		}
+		if jsonErr := json.Unmarshal(data, &conflict); jsonErr == nil {
+			return nil, &ConflictError{Holder: conflict.Holder, Agent: conflict.Agent}
+		}
+	}
+	return nil, err
+}
+
+// Heartbeat renews a held resource.
+func (c *Client) Heartbeat(resource, agentID string, ttlSec float64) (*Job, error) {
+	var out Job
+	resp, _, err := c.do("POST", "/api/jobs/heartbeat", map[string]any{
+		"resource": resource,
+		"agent_id": agentID,
+		"ttl_sec":  ttlSec,
+	}, &out)
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("not holder")
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Release drops a claim.
+func (c *Client) Release(resource, agentID string) error {
+	resp, data, err := c.do("POST", "/api/jobs/release", map[string]string{
+		"resource": resource,
+		"agent_id": agentID,
+	}, nil)
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return fmt.Errorf("not holder")
+		}
+		return fmt.Errorf("%s: %d: %s", "/api/jobs/release", resp.StatusCode, string(data))
+	}
+	return nil
+}
+
+// GetJob checks who holds a resource. Free returns (nil, nil).
+func (c *Client) GetJob(resource string) (*Job, error) {
+	var out Job
+	resp, data, err := c.do("GET", "/api/jobs/"+resource, nil, &out)
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s: %d: %s", "/api/jobs/"+resource, resp.StatusCode, string(data))
+	}
+	return &out, nil
+}
+
+// ListJobs returns all active jobs.
+func (c *Client) ListJobs() ([]*Job, error) {
+	var out []*Job
+	_, _, err := c.do("GET", "/api/jobs", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListAgents returns all registered agents.
+func (c *Client) ListAgents() ([]*Agent, error) {
+	var out []*Agent
+	_, _, err := c.do("GET", "/api/agents", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListEvents returns recent events.
+func (c *Client) ListEvents(limit int) ([]Event, error) {
+	u := fmt.Sprintf("/api/events?limit=%s", strconv.Itoa(limit))
+	var out []Event
+	_, _, err := c.do("GET", u, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
