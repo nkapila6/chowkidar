@@ -6,7 +6,7 @@ A localhost job board for autonomous agents to avoid colliding on shared resourc
 
 You have multiple agents working across many repos or folders. They can step on each other: two agents run `git rebase`, two write to the same CSV, two pull the same model weights. Chowkidar does not assign work and does not dispatch tasks. It only answers one question: "Is anyone else using this resource right now?"
 
-Agents ask the board before they touch a resource. If the resource is free, the agent claims it with a TTL. If another live claim exists, the agent is told "busy" and can reroute, wait, or pick a different target. Enforcement is advisory: agents must check, but the board will not stop a rogue process.
+Agents ask the board before they touch a resource. If the resource is free, the agent claims it. If another live claim exists, the agent is told "busy" and can reroute, wait, or pick a different target. Enforcement is advisory: agents must check, but the board will not stop a rogue process.
 
 ## How it works
 
@@ -14,7 +14,7 @@ Agents ask the board before they touch a resource. If the resource is free, the 
 - Project is auto-detected from `git rev-parse --show-toplevel` (or cwd basename). Override with `--project` or `CHOWKIDAR_PROJECT`.
 - Jobs are scoped to `project/resource`, so `icmlhf/paper-foo` and `chowkidar/paper-foo` are independent.
 - In-memory state guarded by a mutex, with periodic JSON persistence every 10s and on every mutating call.
-- Jobs do NOT auto-expire by default. Use `--sweep` to enable the sweeper goroutine.
+- Claims are tracked by the owning process's PID and a last-seen timestamp. The sweeper auto-releases a job if the PID dies or the last-seen is older than the staleness threshold (default 900s = 15 min).
 - Manual cleanup via `ck rm`, `ck clear`, `ck prune`.
 - Agents can report completed work with `ck done`; completed tasks appear in `ck history` and on the dashboard.
 - Zero dependencies: standard library only, no CGO, no SQLite.
@@ -59,13 +59,13 @@ From any agent (in any repo):
 
 ```
 # claim a resource in the current project
-ck claim paper-bioprobench --as agent-alpha --ttl 600
+ck claim paper-bioprobench --as agent-alpha
 
 # check who holds it
 ck who paper-bioprobench
 
-# renew while working
-ck heartbeat paper-bioprobench --as agent-alpha --ttl 600
+# bump last-seen for a long-running task
+ck touch paper-bioprobench --as agent-alpha
 
 # release when done
 ck release paper-bioprobench --as agent-alpha
@@ -74,15 +74,17 @@ ck release paper-bioprobench --as agent-alpha
 ck done paper-bioprobench --as agent-alpha --note "reproduced 3 claims"
 ```
 
-Output now includes the project:
+Output now includes the project and the tracked PID:
 
 ```
-claimed: icmlhf/paper-bioprobench
-held by agent-alpha in icmlhf, claimed 2s ago, expires in 9m 58s
+claimed: icmlhf/paper-bioprobench (pid 12345)
+held by agent-alpha (pid 12345) in icmlhf, claimed 2s ago, last seen just now
 done: icmlhf/paper-bioprobench (took 3m 24s)
 ```
 
 If `--as` is omitted on `claim`, `ck` generates an agent id like `agent-a1b2c3d4` and prints it so the caller can capture it.
+
+The default PID used by `ck claim` is the caller's parent process (`os.Getppid()`), so the job auto-releases if the agent that spawned `ck` dies. To track a different process, use `--pid N`. To disable PID-based auto-release and rely only on staleness or manual removal, use `--pid 0`.
 
 ## Config
 
@@ -98,7 +100,7 @@ State is stored at `~/.chowkidar/state.json` (global, not repo-relative). Add `~
 
 ## Cleanup
 
-By default, jobs and agents persist until explicitly removed. No auto-expiry runs.
+Jobs auto-release when their owning PID dies or when their last-seen exceeds the staleness threshold.
 
 - `ck rm <resource>` - force-remove a job regardless of who holds it.
 - `ck rm <resource> --project X` - remove a job in a specific project.
@@ -107,13 +109,13 @@ By default, jobs and agents persist until explicitly removed. No auto-expiry run
 - `ck prune [--max-age 1800]` - manually prune idle agents.
 - `ck history` - list recently completed tasks.
 
-To enable automatic expiry, start the server with `--sweep`:
+The staleness threshold is set at server start time:
 
 ```
-ck serve --port 8765 --sweep --max-age 1800
+ck serve --port 8765 --stale 900
 ```
 
-With `--sweep`, expired jobs are removed and idle agents are pruned every 5 seconds.
+The sweeper runs every 5 seconds, always. There is no flag to disable it; it is cheap and required for PID-death detection.
 
 ## CLI
 
@@ -124,7 +126,7 @@ With `--sweep`, expired jobs are removed and idle agents are pruned every 5 seco
 - `ck serve restart` - restart the daemon.
 - `ck register` - register an agent.
 - `ck claim` - claim a resource.
-- `ck heartbeat` - extend a claim.
+- `ck touch` - update a claim's last-seen timestamp.
 - `ck release` - drop a claim.
 - `ck done` - mark a resource as finished (releases if held).
 - `ck who` - query the holder of a resource.

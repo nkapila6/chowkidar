@@ -12,16 +12,15 @@ import (
 	"time"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 // ServerConfig holds runtime settings.
 type ServerConfig struct {
-	Host    string
-	Port    int
-	DBPath  string
-	PidFile string
-	MaxAge  float64
-	Sweep   bool
+	Host     string
+	Port     int
+	DBPath   string
+	PidFile  string
+	StaleSec float64
 }
 
 // Server wraps the HTTP router and the store.
@@ -41,7 +40,7 @@ func (srv *Server) router() *http.ServeMux {
 	mux.HandleFunc("GET /api/health", srv.handleHealth)
 	mux.HandleFunc("POST /api/agents/register", srv.handleRegister)
 	mux.HandleFunc("POST /api/jobs/claim", srv.handleClaim)
-	mux.HandleFunc("POST /api/jobs/heartbeat", srv.handleHeartbeat)
+	mux.HandleFunc("POST /api/jobs/touch", srv.handleTouch)
 	mux.HandleFunc("POST /api/jobs/release", srv.handleRelease)
 	mux.HandleFunc("GET /api/jobs", srv.handleListJobs)
 	mux.HandleFunc("GET /api/jobs/lookup", srv.handleGetJob)
@@ -66,7 +65,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func (srv *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(renderDashboard(srv.store)))
+	w.Write([]byte(renderDashboard(srv.store, srv.config.StaleSec)))
 }
 
 func (srv *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -94,10 +93,10 @@ func (srv *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 func (srv *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Project  string  `json:"project"`
-		Resource string  `json:"resource"`
-		AgentID  string  `json:"agent_id"`
-		TTLSec   float64 `json:"ttl_sec"`
+		Project  string `json:"project"`
+		Resource string `json:"resource"`
+		AgentID  string `json:"agent_id"`
+		PID      int    `json:"pid"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -107,14 +106,11 @@ func (srv *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "resource and agent_id required"})
 		return
 	}
-	if body.TTLSec <= 0 {
-		body.TTLSec = 600
-	}
 	if body.Project == "" {
 		body.Project = "default"
 	}
 
-	job, conflict := srv.store.ClaimJob(body.Project, body.Resource, body.AgentID, body.TTLSec)
+	job, conflict := srv.store.ClaimJob(body.Project, body.Resource, body.AgentID, body.PID)
 	_ = srv.store.Persist()
 	if conflict != nil {
 		holder := srv.store.Agents[conflict.AgentID]
@@ -132,25 +128,21 @@ func (srv *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, job)
 }
 
-func (srv *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+func (srv *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Project  string  `json:"project"`
-		Resource string  `json:"resource"`
-		AgentID  string  `json:"agent_id"`
-		TTLSec   float64 `json:"ttl_sec"`
+		Project  string `json:"project"`
+		Resource string `json:"resource"`
+		AgentID  string `json:"agent_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	if body.TTLSec <= 0 {
-		body.TTLSec = 600
-	}
 	if body.Project == "" {
 		body.Project = "default"
 	}
 
-	job, ok := srv.store.Heartbeat(body.Project, body.Resource, body.AgentID, body.TTLSec)
+	job, ok := srv.store.Touch(body.Project, body.Resource, body.AgentID)
 	_ = srv.store.Persist()
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_holder"})
@@ -195,7 +187,7 @@ func (srv *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		project = "default"
 	}
 	job := srv.store.GetJob(project, resource)
-	if job == nil || job.ExpiresAt <= now() {
+	if job == nil || !srv.store.isJobActive(job) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "free"})
 		return
 	}
@@ -302,8 +294,11 @@ func RunServer(cfg ServerConfig) error {
 	if cfg.DBPath == "" {
 		cfg.DBPath = defaultDBPath()
 	}
+	if cfg.StaleSec <= 0 {
+		cfg.StaleSec = 900
+	}
 
-	store, err := NewStore(cfg.DBPath)
+	store, err := NewStore(cfg.DBPath, cfg.StaleSec)
 	if err != nil {
 		return err
 	}
@@ -312,9 +307,7 @@ func RunServer(cfg ServerConfig) error {
 	defer cancel()
 
 	go store.StartPersistLoop(ctx)
-	if cfg.Sweep {
-		go store.StartExpiryLoop(ctx, 5*time.Second, cfg.MaxAge)
-	}
+	go store.StartSweeperLoop(ctx, 5*time.Second)
 
 	// Persist after any crash recovery is loaded.
 	_ = store.Persist()

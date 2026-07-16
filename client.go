@@ -95,13 +95,13 @@ func (c *Client) Register(agentID, sessionLabel string) (*Agent, error) {
 }
 
 // Claim tries to take ownership of a resource.
-func (c *Client) Claim(project, resource, agentID string, ttlSec float64) (*Job, error) {
+func (c *Client) Claim(project, resource, agentID string, pid int) (*Job, error) {
 	var out Job
 	resp, data, err := c.do("POST", "/api/jobs/claim", map[string]any{
 		"project":  project,
 		"resource": resource,
 		"agent_id": agentID,
-		"ttl_sec":  ttlSec,
+		"pid":      pid,
 	}, &out)
 	if err == nil {
 		return &out, nil
@@ -119,14 +119,13 @@ func (c *Client) Claim(project, resource, agentID string, ttlSec float64) (*Job,
 	return nil, err
 }
 
-// Heartbeat renews a held resource.
-func (c *Client) Heartbeat(project, resource, agentID string, ttlSec float64) (*Job, error) {
+// Touch updates a held resource's last-seen timestamp.
+func (c *Client) Touch(project, resource, agentID string) (*Job, error) {
 	var out Job
-	resp, _, err := c.do("POST", "/api/jobs/heartbeat", map[string]any{
+	resp, _, err := c.do("POST", "/api/jobs/touch", map[string]any{
 		"project":  project,
 		"resource": resource,
 		"agent_id": agentID,
-		"ttl_sec":  ttlSec,
 	}, &out)
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {

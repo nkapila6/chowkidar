@@ -42,19 +42,27 @@ One global server per machine. The server holds in-memory state guarded by a
 Four data structures:
 - **agents** - map[agent_id]*Agent. Registered once, reused across claims.
 - **jobs** - map[project+"/"+resource]*Job. One active job per project+resource
-  pair. TTL stored as ExpiresAt but NOT auto-enforced unless `--sweep` is on.
+  pair. Active means the PID is alive AND last_seen is within the staleness
+  threshold. Inactive jobs are treated as free.
 - **done** - capped slice of DoneTask (last 1000). Records finished work with
   duration and note.
 - **events** - append-only slice, last 500. Audit log of every claim/release/
-  heartbeat/expire/prune/register/done.
+  touch/expire/prune/register/done.
 
 Project resolution order: `--project` flag > `CHOWKIDAR_PROJECT` env > git root
 basename > cwd basename. Jobs are always keyed by `project/resource`.
 
-Claim logic: if an active job (ExpiresAt > now) exists for the same
-project+resource and is held by a different agent, return 409 conflict. Same
-agent = renewal. No active job = new claim. Expired jobs are treated as free
-(the check is ExpiresAt > now).
+Claim logic: if an active job exists for the same project+resource and is held
+by a different agent, return 409 conflict. Same agent = renewal (updates PID and
+last_seen). Inactive job = overwrite. There is no TTL extension because there
+is no TTL.
+
+A job is active if `syscall.Kill(pid, 0)` succeeds and `now - last_seen <=
+staleness_threshold`. If `pid <= 0`, PID checks are skipped and the job is
+active purely by staleness. `pid 0` is an escape hatch for manual-only jobs.
+
+`ck touch` updates `last_seen`. It is intended for long-running tasks that may
+outlive the default 15 minute staleness threshold.
 
 `ck done` records a DoneTask. If the caller currently holds the job, it is
 released and DurationSec is computed from ClaimedAt to FinishedAt. If not held,
@@ -69,10 +77,11 @@ the done task is still recorded but duration is 0.
 - **In-memory, not file-locked direct access.** A live server gives us the HTTP
   API and the dashboard for free. File-locking approaches (flock) can't serve a
   web UI and get awkward under concurrent reads.
-- **No auto-expiry by default.** For agent work sessions that can be long, auto-
-  expiry is a liability: a running agent could have its job yanked mid-task.
-  Manual cleanup (`ck rm`, `ck clear`, `ck prune`) is safer. `--sweep` exists
-  for unattended long runs.
+- **PID liveness + staleness instead of TTL + heartbeats.** Simpler model: the
+  job dies with the process, or if the process stops touching the board. No
+  need to negotiate TTL durations or run heartbeats for short tasks. `ck touch`
+  handles the rare long task that exceeds the staleness window. This removes
+  the `--sweep` flag and the "should I enable expiry?" decision.
 - **Advisory enforcement.** The board reports status; it can't stop a rogue
   process from touching a resource. Agents must check before acting. This is
   the right tradeoff: no filesystem hooks, no kernel integration, just a
@@ -97,11 +106,13 @@ the done task is still recorded but duration is 0.
 - Events are capped at 500. Old events are dropped silently. This is enough for
   an audit trail during a work session but not for long-term history.
 - Done tasks are capped at 1000. Oldest entries are trimmed.
+- `ck claim` defaults to tracking the caller's PPID. If `ck` is run from a
+  shell that is a child of the agent, the agent's PID is tracked. Use `--pid N`
+  to override or `--pid 0` for a manual-only job.
+- A zombie process may still pass `syscall.Kill(pid, 0)` until it is reaped. In
+  practice this is acceptable because the agent is effectively dead.
 - `ck clear` removes jobs but does not touch agents. Use `ck prune` to
   clean up idle agents separately.
-- TTL on jobs is stored but not enforced without `--sweep`. A job with a 60s
-  TTL will sit forever if sweep is off and nobody releases it. Use `ck rm`
-  for stuck jobs.
 - Project auto-detection runs `git rev-parse --show-toplevel`. In a directory
   that is not inside a git repo, it falls back to the cwd basename.
 
@@ -111,7 +122,7 @@ the done task is still recorded but duration is 0.
 mkdir -p /tmp/ck-test && cd /tmp/ck-test
 git init .                      # optional, gives project "ck-test"
 ck serve --port 8765
-ck claim foo --as bot1 --ttl 600
+ck claim foo --as bot1
 ck who foo
 ck claim foo --as bot2          # BUSY, exit 1
 ck done foo --as bot1 --note "finished"
@@ -132,7 +143,5 @@ Already on GitHub at https://github.com/nkapila6/chowkidar. Install via
 
 - WebSocket/SSE for live dashboard updates instead of meta refresh polling.
 - `ck watch` command that streams events to the terminal (like `tail -f`).
-- Agent heartbeat auto-renewal: a background goroutine in the CLI that keeps
-  a job alive while a long-running command executes.
 - Multi-resource claims (claim a folder AND a git branch atomically).
 - Prometheus metrics endpoint.

@@ -232,7 +232,7 @@ func usage() string {
 	return `chowkidar - agent job board
 
 Subcommands:
-  serve [--host 127.0.0.1] [--port 8765] [--db PATH] [--sweep] [--max-age 1800]
+  serve [--host 127.0.0.1] [--port 8765] [--db PATH] [--stale 900]
         Start the daemon. Use --foreground (or -f) to block for debugging.
   serve status
         Check if the daemon is running.
@@ -242,10 +242,11 @@ Subcommands:
         Stop if running, then start again.
   register <agent_id> [--label ...] [--server URL]
         Register an agent.
-  claim <resource> [--as <agent_id>] [--ttl 600] [--project X] [--server URL]
-        Try to claim a resource. Exits 1 if busy.
-  heartbeat <resource> --as <agent_id> [--ttl 600] [--project X] [--server URL]
-        Renew a claim.
+  claim <resource> [--as <agent_id>] [--pid N] [--project X] [--server URL]
+        Try to claim a resource. Exits 1 if busy. Default pid is caller's
+        ppid; use --pid 0 to disable pid-based auto-release.
+  touch <resource> --as <agent_id> [--project X] [--server URL]
+        Update last-seen for a held claim. Used for long-running tasks.
   release <resource> --as <agent_id> [--project X] [--server URL]
         Release a claim.
   done <resource> --as <agent_id> [--note "..."] [--project X] [--server URL]
@@ -293,8 +294,8 @@ func main() {
 		cmdRegister(os.Args[2:])
 	case "claim":
 		cmdClaim(os.Args[2:])
-	case "heartbeat":
-		cmdHeartbeat(os.Args[2:])
+	case "touch":
+		cmdTouch(os.Args[2:])
 	case "release":
 		cmdRelease(os.Args[2:])
 	case "done":
@@ -341,8 +342,7 @@ func cmdServe(args []string) {
 	host := fs.String("host", "127.0.0.1", "listen host")
 	port := fs.Int("port", defaultPort, "listen port")
 	db := fs.String("db", defaultDBPath(), "state file path")
-	sweep := fs.Bool("sweep", false, "enable auto-expiry sweeper goroutine")
-	maxAge := fs.Float64("max-age", 1800, "max agent idle age in seconds (only with --sweep)")
+	stale := fs.Float64("stale", 900, "staleness threshold in seconds")
 	foreground := fs.Bool("foreground", false, "run in foreground (do not daemonize)")
 	f := fs.Bool("f", false, "shorthand for --foreground")
 	daemon := fs.Bool("__daemon", false, "internal: run as daemon child")
@@ -355,11 +355,10 @@ func cmdServe(args []string) {
 	}
 
 	cfg := ServerConfig{
-		Host:   *host,
-		Port:   *port,
-		DBPath: *db,
-		MaxAge: *maxAge,
-		Sweep:  *sweep,
+		Host:     *host,
+		Port:     *port,
+		DBPath:   *db,
+		StaleSec: *stale,
 	}
 
 	if *daemon {
@@ -409,12 +408,7 @@ func cmdServe(args []string) {
 		"--host", *host,
 		"--port", strconv.Itoa(*port),
 		"--db", *db,
-	}
-	if *sweep {
-		childArgs = append(childArgs, "--sweep")
-	}
-	if *maxAge != 1800 {
-		childArgs = append(childArgs, "--max-age", strconv.FormatFloat(*maxAge, 'f', -1, 64))
+		"--stale", strconv.FormatFloat(*stale, 'f', -1, 64),
 	}
 
 	cmd := exec.Command(exe, childArgs[1:]...)
@@ -500,7 +494,7 @@ func cmdRegister(args []string) {
 func cmdClaim(args []string) {
 	fs := flag.NewFlagSet("claim", flag.ExitOnError)
 	as := fs.String("as", "", "agent id")
-	ttl := fs.Float64("ttl", 600, "claim TTL in seconds")
+	pidFlag := fs.Int("pid", -1, "owning process pid (default caller's ppid; 0 disables pid liveness)")
 	project := fs.String("project", "", "project name")
 	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
@@ -508,10 +502,15 @@ func cmdClaim(args []string) {
 	*project = detectProject(*project)
 
 	if len(pos) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: ck claim <resource> [--as <agent_id>] [--ttl 600]")
+		fmt.Fprintln(os.Stderr, "usage: ck claim <resource> [--as <agent_id>] [--pid N]")
 		os.Exit(2)
 	}
 	resource := pos[0]
+
+	pid := *pidFlag
+	if pid < 0 {
+		pid = os.Getppid()
+	}
 
 	generated := false
 	if *as == "" {
@@ -528,7 +527,7 @@ func cmdClaim(args []string) {
 			os.Exit(1)
 		}
 	}
-	job, err := c.Claim(*project, resource, *as, *ttl)
+	job, err := c.Claim(*project, resource, *as, pid)
 	if err != nil {
 		var ce *ConflictError
 		if ok := errorAs(err, &ce); ok {
@@ -551,7 +550,7 @@ func cmdClaim(args []string) {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-	fmt.Println("claimed:", job.Project+"/"+job.Resource)
+	fmt.Printf("claimed: %s/%s (pid %d)\n", job.Project, job.Resource, job.PID)
 }
 
 // errorAs checks if err matches target using type assertions.
@@ -567,10 +566,9 @@ func errorAs(err error, target any) bool {
 	return false
 }
 
-func cmdHeartbeat(args []string) {
-	fs := flag.NewFlagSet("heartbeat", flag.ExitOnError)
+func cmdTouch(args []string) {
+	fs := flag.NewFlagSet("touch", flag.ExitOnError)
 	as := fs.String("as", "", "agent id")
-	ttl := fs.Float64("ttl", 600, "heartbeat TTL in seconds")
 	project := fs.String("project", "", "project name")
 	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
@@ -578,11 +576,11 @@ func cmdHeartbeat(args []string) {
 	*project = detectProject(*project)
 
 	if len(pos) < 1 || *as == "" {
-		fmt.Fprintln(os.Stderr, "usage: ck heartbeat <resource> --as <agent_id>")
+		fmt.Fprintln(os.Stderr, "usage: ck touch <resource> --as <agent_id>")
 		os.Exit(2)
 	}
 	c := NewClient(*server)
-	if _, err := c.Heartbeat(*project, pos[0], *as, *ttl); err != nil {
+	if _, err := c.Touch(*project, pos[0], *as); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -676,11 +674,13 @@ func cmdWho(args []string) {
 			break
 		}
 	}
+	base := fmt.Sprintf("held by %s (pid %d) in %s, claimed %s, last seen %s",
+		job.AgentID, job.PID, job.Project, relTime(job.ClaimedAt), relTime(job.LastSeen))
 	if label != "" {
-		fmt.Printf("held by %s (%s) in %s, claimed %s, expires in %s\n", job.AgentID, label, job.Project, relTime(job.ClaimedAt), relFuture(job.ExpiresAt))
-	} else {
-		fmt.Printf("held by %s in %s, claimed %s, expires in %s\n", job.AgentID, job.Project, relTime(job.ClaimedAt), relFuture(job.ExpiresAt))
+		base = fmt.Sprintf("held by %s (%s) (pid %d) in %s, claimed %s, last seen %s",
+			job.AgentID, label, job.PID, job.Project, relTime(job.ClaimedAt), relTime(job.LastSeen))
 	}
+	fmt.Println(base)
 }
 
 func cmdList(args []string) {
@@ -708,13 +708,13 @@ func cmdList(args []string) {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "PROJECT\tRESOURCE\tHOLDER\tCLAIMED\tEXPIRES")
+	fmt.Fprintln(w, "PROJECT\tRESOURCE\tHOLDER\tPID\tCLAIMED\tLAST SEEN")
 	for _, j := range jobs {
 		holder := j.AgentID
 		if l := labels[j.AgentID]; l != "" {
 			holder += fmt.Sprintf(" (%s)", l)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", j.Project, j.Resource, holder, relTime(j.ClaimedAt), relFuture(j.ExpiresAt))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", j.Project, j.Resource, holder, j.PID, relTime(j.ClaimedAt), relTime(j.LastSeen))
 	}
 	w.Flush()
 }
@@ -791,9 +791,9 @@ func cmdEvents(args []string) {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "TIME\tKIND\tAGENT\tRESOURCE")
+	fmt.Fprintln(w, "TIME\tKIND\tAGENT\tRESOURCE\tDETAIL")
 	for _, e := range events {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", relTime(e.TS), e.Kind, e.AgentID, e.Resource)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", relTime(e.TS), e.Kind, e.AgentID, e.Resource, e.Detail)
 	}
 	w.Flush()
 }

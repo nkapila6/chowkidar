@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -18,13 +19,14 @@ type Agent struct {
 	LastSeen     float64 `json:"last_seen"`
 }
 
-// Job is a resource claim with a time-to-live.
+// Job is a resource claim tied to a process and a last-seen timestamp.
 type Job struct {
 	Project   string  `json:"project"`
 	Resource  string  `json:"resource"`
 	AgentID   string  `json:"agent_id"`
+	PID       int     `json:"pid"`
 	ClaimedAt float64 `json:"claimed_at"`
-	ExpiresAt float64 `json:"expires_at"`
+	LastSeen  float64 `json:"last_seen"`
 }
 
 // DoneTask records a completed resource claim.
@@ -49,9 +51,10 @@ type Event struct {
 
 // Store is the in-memory truth, persisted to JSON on disk.
 type Store struct {
-	mu     sync.RWMutex
-	dbPath string
-	dirty  bool
+	mu       sync.RWMutex
+	dbPath   string
+	staleSec float64
+	dirty    bool
 
 	Agents map[string]*Agent `json:"agents"`
 	Jobs   map[string]*Job   `json:"jobs"`
@@ -77,18 +80,19 @@ type storeState struct {
 }
 
 // NewStore creates the data dir, loads existing state, and initialises maps.
-func NewStore(dbPath string) (*Store, error) {
+func NewStore(dbPath string, staleSec float64) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
 	s := &Store{
-		dbPath: dbPath,
-		Agents: make(map[string]*Agent),
-		Jobs:   make(map[string]*Job),
-		Done:   make([]DoneTask, 0),
-		Events: make([]Event, 0),
-		nextID: 1,
+		dbPath:   dbPath,
+		staleSec: staleSec,
+		Agents:   make(map[string]*Agent),
+		Jobs:     make(map[string]*Job),
+		Done:     make([]DoneTask, 0),
+		Events:   make([]Event, 0),
+		nextID:   1,
 	}
 
 	if _, err := os.Stat(dbPath); err == nil {
@@ -98,6 +102,21 @@ func NewStore(dbPath string) (*Store, error) {
 	}
 
 	return s, nil
+}
+
+// isJobActive reports whether a job is held by a live process and not stale.
+// It is safe to call under a read lock or no lock; it only reads job fields.
+func (s *Store) isJobActive(j *Job) bool {
+	if j == nil {
+		return false
+	}
+	if s.staleSec > 0 && now()-j.LastSeen > s.staleSec {
+		return false
+	}
+	if j.PID <= 0 {
+		return true
+	}
+	return syscall.Kill(j.PID, 0) == nil
 }
 
 // RegisterAgent records that an agent is alive.
@@ -134,7 +153,7 @@ func jobKey(project, resource string) string {
 
 // ClaimJob tries to take ownership of a resource in a project.
 // Returns (job, conflictHolder). If conflictHolder is non-nil, claim failed.
-func (s *Store) ClaimJob(project, resource, agentID string, ttlSec float64) (*Job, *Job) {
+func (s *Store) ClaimJob(project, resource, agentID string, pid int) (*Job, *Job) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -150,10 +169,11 @@ func (s *Store) ClaimJob(project, resource, agentID string, ttlSec float64) (*Jo
 	}
 
 	key := jobKey(project, resource)
-	now := now()
-	if existing, ok := s.Jobs[key]; ok && existing.ExpiresAt > now {
+	t := now()
+	if existing, ok := s.Jobs[key]; ok && s.isJobActive(existing) {
 		if existing.AgentID == agentID {
-			existing.ExpiresAt = now + ttlSec
+			existing.PID = pid
+			existing.LastSeen = t
 			s.logEvent(agentID, project+"/"+resource, "claim", "renewed by same agent")
 			s.dirty = true
 			return existing, nil
@@ -166,8 +186,9 @@ func (s *Store) ClaimJob(project, resource, agentID string, ttlSec float64) (*Jo
 		Project:   project,
 		Resource:  resource,
 		AgentID:   agentID,
-		ClaimedAt: now,
-		ExpiresAt: now + ttlSec,
+		PID:       pid,
+		ClaimedAt: t,
+		LastSeen:  t,
 	}
 	s.Jobs[key] = job
 	s.logEvent(agentID, project+"/"+resource, "claim", "claimed")
@@ -175,8 +196,8 @@ func (s *Store) ClaimJob(project, resource, agentID string, ttlSec float64) (*Jo
 	return job, nil
 }
 
-// Heartbeat extends a job. Only the current holder can do it.
-func (s *Store) Heartbeat(project, resource, agentID string, ttlSec float64) (*Job, bool) {
+// Touch updates a job's last-seen timestamp. Only the current holder can do it.
+func (s *Store) Touch(project, resource, agentID string) (*Job, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -186,12 +207,12 @@ func (s *Store) Heartbeat(project, resource, agentID string, ttlSec float64) (*J
 		return nil, false
 	}
 
-	now := now()
-	job.ExpiresAt = now + ttlSec
+	t := now()
+	job.LastSeen = t
 	if a, ok := s.Agents[agentID]; ok {
-		a.LastSeen = now
+		a.LastSeen = t
 	}
-	s.logEvent(agentID, project+"/"+resource, "heartbeat", "")
+	s.logEvent(agentID, project+"/"+resource, "touch", "")
 	s.dirty = true
 	return job, true
 }
@@ -250,7 +271,7 @@ func (s *Store) ClearJobs(project string) int {
 	return len(keys)
 }
 
-// GetJob returns a job by project and resource, even if expired. Caller decides meaning.
+// GetJob returns a job by project and resource, even if inactive.
 func (s *Store) GetJob(project, resource string) *Job {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -262,13 +283,12 @@ func (s *Store) ListJobs(project string, activeOnly bool) []*Job {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	now := now()
 	out := make([]*Job, 0, len(s.Jobs))
 	for _, j := range s.Jobs {
 		if project != "" && j.Project != project {
 			continue
 		}
-		if activeOnly && j.ExpiresAt <= now {
+		if activeOnly && !s.isJobActive(j) {
 			continue
 		}
 		// Return a shallow copy to avoid callers mutating stored state.
@@ -276,8 +296,9 @@ func (s *Store) ListJobs(project string, activeOnly bool) []*Job {
 			Project:   j.Project,
 			Resource:  j.Resource,
 			AgentID:   j.AgentID,
+			PID:       j.PID,
 			ClaimedAt: j.ClaimedAt,
-			ExpiresAt: j.ExpiresAt,
+			LastSeen:  j.LastSeen,
 		})
 	}
 	return out
@@ -315,22 +336,26 @@ func (s *Store) ListEvents(limit int) []Event {
 	return out
 }
 
-// ExpireJobs removes stale claims and returns what was removed.
-func (s *Store) ExpireJobs() []*Job {
+// SweepDead removes jobs whose process died or became stale.
+func (s *Store) SweepDead() []*Job {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := now()
-	var expired []*Job
+	var removed []*Job
 	for key, job := range s.Jobs {
-		if job.ExpiresAt <= now {
-			expired = append(expired, job)
-			delete(s.Jobs, key)
-			s.logEvent(job.AgentID, job.Project+"/"+job.Resource, "expire", "ttl expired")
-			s.dirty = true
+		if s.isJobActive(job) {
+			continue
 		}
+		reason := "pid dead"
+		if s.staleSec > 0 && now()-job.LastSeen > s.staleSec {
+			reason = "stale"
+		}
+		removed = append(removed, job)
+		delete(s.Jobs, key)
+		s.logEvent(job.AgentID, job.Project+"/"+job.Resource, "expire", reason)
+		s.dirty = true
 	}
-	return expired
+	return removed
 }
 
 // MarkDone records a completed task. If the agent holds the job, it is released.
@@ -513,7 +538,7 @@ func (s *Store) StartPersistLoop(ctx context.Context) {
 }
 
 // PruneAgents removes agents whose last_seen is older than maxAge seconds.
-// Returns the list of pruned agent IDs. Must be called under the write lock.
+// Returns the list of pruned agent IDs.
 func (s *Store) PruneAgents(maxAge float64) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -532,16 +557,15 @@ func (s *Store) PruneAgents(maxAge float64) []string {
 	return pruned
 }
 
-// StartExpiryLoop removes dead claims and stale agents, then persists when changes happen.
-func (s *Store) StartExpiryLoop(ctx context.Context, interval time.Duration, maxAgentAge float64) {
+// StartSweeperLoop removes dead/stale claims at the given interval.
+func (s *Store) StartSweeperLoop(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			expired := s.ExpireJobs()
-			pruned := s.PruneAgents(maxAgentAge)
-			if len(expired) > 0 || len(pruned) > 0 {
+			removed := s.SweepDead()
+			if len(removed) > 0 {
 				_ = s.Persist()
 			}
 		case <-ctx.Done():

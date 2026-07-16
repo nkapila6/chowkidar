@@ -8,7 +8,7 @@ import (
 )
 
 // renderDashboard returns a dark-themed HTML page showing board state.
-func renderDashboard(store *Store) string {
+func renderDashboard(store *Store, staleSec float64) string {
 	jobs := store.ListJobs("", true)
 	agents := store.ListAgents()
 	events := store.ListEvents(20)
@@ -46,9 +46,10 @@ func renderDashboard(store *Store) string {
 		.kind-release { background: #1c3a5a; color: #79c0ff; }
 		.kind-expire { background: #4a1a1a; color: #ff9b9b; }
 		.kind-register { background: #3a3a4a; color: #b0b0b0; }
-		.kind-heartbeat { background: #4a3b12; color: #f5c542; }
+		.kind-touch { background: #4a3b12; color: #f5c542; }
 		.kind-prune { background: #5a3a1a; color: #e67e22; }
 		.empty { color: #888; font-style: italic; }
+		.warn { color: #f5c542; }
 	</style>`
 
 	subtitle := fmt.Sprintf("agent job board - %d projects, %d active jobs", len(projects), len(jobs))
@@ -67,7 +68,7 @@ func renderDashboard(store *Store) string {
 	<h3>` + html.EscapeString(subtitle) + `</h3>
 
 	<h2>` + fmt.Sprintf("%d active jobs", len(jobs)) + `</h2>
-` + renderJobs(jobs, agents) + `
+` + renderJobs(jobs, agents, staleSec) + `
 
 	<h2>recently completed</h2>
 ` + renderDone(done) + `
@@ -82,7 +83,7 @@ func renderDashboard(store *Store) string {
 	return buf
 }
 
-func renderJobs(jobs []*Job, agents []*Agent) string {
+func renderJobs(jobs []*Job, agents []*Agent, staleSec float64) string {
 	if len(jobs) == 0 {
 		return `<p class="empty">(no active jobs)</p>`
 	}
@@ -92,15 +93,19 @@ func renderJobs(jobs []*Job, agents []*Agent) string {
 	}
 
 	buf := `<table>
-<tr><th>Project</th><th>Resource</th><th>Holder</th><th>Claimed</th><th>Expires In</th></tr>`
+<tr><th>Project</th><th>Resource</th><th>Holder</th><th>PID</th><th>Claimed</th><th>Last Seen</th></tr>`
 	for _, j := range jobs {
 		label := agentLabels[j.AgentID]
 		holder := html.EscapeString(j.AgentID)
 		if label != "" {
 			holder += fmt.Sprintf(" <span class=\"muted\">(%s)</span>", html.EscapeString(label))
 		}
-		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td></tr>",
-			html.EscapeString(j.Project), html.EscapeString(j.Resource), holder, relTime(j.ClaimedAt), relFuture(j.ExpiresAt))
+		lsClass := "muted"
+		if staleSec > 0 && time.Since(time.Unix(0, int64(j.LastSeen*1e9))).Seconds() > staleSec*0.75 {
+			lsClass = "warn"
+		}
+		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td class=\"muted\">%s</td><td class=\"%s\">%s</td></tr>",
+			html.EscapeString(j.Project), html.EscapeString(j.Resource), holder, j.PID, relTime(j.ClaimedAt), lsClass, relTime(j.LastSeen))
 	}
 	buf += `</table>`
 	return buf
@@ -139,11 +144,11 @@ func renderEvents(events []Event) string {
 		return `<p class="empty">(no events yet)</p>`
 	}
 	buf := `<table>
-<tr><th>Time</th><th>Kind</th><th>Agent</th><th>Resource</th></tr>`
+<tr><th>Time</th><th>Kind</th><th>Agent</th><th>Resource</th><th>Detail</th></tr>`
 	for _, e := range events {
 		cls := "kind-" + e.Kind
-		buf += fmt.Sprintf("<tr><td class=\"muted\">%s</td><td><span class=\"kind %s\">%s</span></td><td>%s</td><td>%s</td></tr>",
-			relTime(e.TS), cls, html.EscapeString(e.Kind), html.EscapeString(e.AgentID), html.EscapeString(e.Resource))
+		buf += fmt.Sprintf("<tr><td class=\"muted\">%s</td><td><span class=\"kind %s\">%s</span></td><td>%s</td><td>%s</td><td>%s</td></tr>",
+			relTime(e.TS), cls, html.EscapeString(e.Kind), html.EscapeString(e.AgentID), html.EscapeString(e.Resource), html.EscapeString(e.Detail))
 	}
 	buf += `</table>`
 	return buf
