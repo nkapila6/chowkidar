@@ -1,4 +1,4 @@
-package main
+package chowkidar
 
 import (
 	"fmt"
@@ -105,7 +105,7 @@ func renderJobs(jobs []*Job, agents []*Agent, staleSec float64) string {
 			lsClass = "warn"
 		}
 		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td class=\"muted\">%s</td><td class=\"%s\">%s</td></tr>",
-			html.EscapeString(j.Project), html.EscapeString(j.Resource), holder, j.PID, relTime(j.ClaimedAt), lsClass, relTime(j.LastSeen))
+			html.EscapeString(j.Project), html.EscapeString(j.Resource), holder, j.PID, RelTime(j.ClaimedAt), lsClass, RelTime(j.LastSeen))
 	}
 	buf += `</table>`
 	return buf
@@ -119,7 +119,7 @@ func renderDone(done []DoneTask) string {
 <tr><th>Project</th><th>Resource</th><th>Agent</th><th>Finished</th><th>Duration</th><th>Note</th></tr>`
 	for _, d := range done {
 		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td><td>%s</td></tr>",
-			html.EscapeString(d.Project), html.EscapeString(d.Resource), html.EscapeString(d.AgentID), relTime(d.FinishedAt), formatDuration(d.DurationSec), html.EscapeString(d.Note))
+			html.EscapeString(d.Project), html.EscapeString(d.Resource), html.EscapeString(d.AgentID), RelTime(d.FinishedAt), FormatDuration(d.DurationSec), html.EscapeString(d.Note))
 	}
 	buf += `</table>`
 	return buf
@@ -133,7 +133,7 @@ func renderAgents(agents []*Agent) string {
 <tr><th>Agent</th><th>Label</th><th>Last Seen</th></tr>`
 	for _, a := range agents {
 		buf += fmt.Sprintf("<tr><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td></tr>",
-			html.EscapeString(a.AgentID), html.EscapeString(a.SessionLabel), relTime(a.LastSeen))
+			html.EscapeString(a.AgentID), html.EscapeString(a.SessionLabel), RelTime(a.LastSeen))
 	}
 	buf += `</table>`
 	return buf
@@ -148,14 +148,14 @@ func renderEvents(events []Event) string {
 	for _, e := range events {
 		cls := "kind-" + e.Kind
 		buf += fmt.Sprintf("<tr><td class=\"muted\">%s</td><td><span class=\"kind %s\">%s</span></td><td>%s</td><td>%s</td><td>%s</td></tr>",
-			relTime(e.TS), cls, html.EscapeString(e.Kind), html.EscapeString(e.AgentID), html.EscapeString(e.Resource), html.EscapeString(e.Detail))
+			RelTime(e.TS), cls, html.EscapeString(e.Kind), html.EscapeString(e.AgentID), html.EscapeString(e.Resource), html.EscapeString(e.Detail))
 	}
 	buf += `</table>`
 	return buf
 }
 
-// relTime converts a timestamp to a human-friendly relative past string.
-func relTime(ts float64) string {
+// RelTime converts a timestamp to a human-friendly relative past string.
+func RelTime(ts float64) string {
 	d := time.Since(time.Unix(0, int64(ts*1e9)))
 	if d < 5*time.Second {
 		return "just now"
@@ -172,8 +172,8 @@ func relTime(ts float64) string {
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 }
 
-// relFuture converts a timestamp to a human-friendly remaining time string.
-func relFuture(ts float64) string {
+// RelFuture converts a timestamp to a human-friendly remaining time string.
+func RelFuture(ts float64) string {
 	d := time.Until(time.Unix(0, int64(ts*1e9)))
 	if d < 0 {
 		return "expired"
@@ -190,7 +190,7 @@ func relFuture(ts float64) string {
 	return fmt.Sprintf("%dd left", int(d.Hours()/24))
 }
 
-func formatDuration(secs float64) string {
+func FormatDuration(secs float64) string {
 	d := time.Duration(secs * float64(time.Second))
 	mins := int(d.Minutes())
 	rem := int(d.Seconds()) % 60

@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"github.com/nkapila6/chowkidar"
 )
 
 const defaultPort = 8765
@@ -129,8 +131,8 @@ func pidAlive(pid int) bool {
 
 // healthCheck hits the health endpoint.
 func healthCheck(url string) bool {
-	c := NewClient(url)
-	resp, _, err := c.do("GET", "/api/health", nil, nil)
+	c := chowkidar.NewClient(url)
+	resp, _, err := c.Do("GET", "/api/health", nil, nil)
 	return err == nil && resp != nil && resp.StatusCode == 200
 }
 
@@ -170,7 +172,7 @@ func cmdRm(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: ck rm <resource>")
 		os.Exit(2)
 	}
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	removed, err := c.RemoveJob(*project, pos[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -191,7 +193,7 @@ func cmdClear(args []string) {
 	*server = resolveServerURL(*server)
 	*project = detectProject(*project)
 
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	n, err := c.ClearJobs(*project)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -207,7 +209,7 @@ func cmdPrune(args []string) {
 	_, _ = parseCommand(fs, args)
 	*server = resolveServerURL(*server)
 
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	result, err := c.PruneAgents(*maxAge)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -385,7 +387,7 @@ func cmdServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	host := fs.String("host", "127.0.0.1", "listen host")
 	port := fs.Int("port", defaultPort, "listen port")
-	db := fs.String("db", defaultDBPath(), "state file path")
+	db := fs.String("db", chowkidar.DefaultDBPath(), "state file path")
 	stale := fs.Float64("stale", 900, "staleness threshold in seconds")
 	foreground := fs.Bool("foreground", false, "run in foreground (do not daemonize)")
 	f := fs.Bool("f", false, "shorthand for --foreground")
@@ -398,7 +400,7 @@ func cmdServe(args []string) {
 		*foreground = true
 	}
 
-	cfg := ServerConfig{
+	cfg := chowkidar.ServerConfig{
 		Host:     *host,
 		Port:     *port,
 		DBPath:   *db,
@@ -415,7 +417,7 @@ func cmdServe(args []string) {
 			os.Stdout = logF
 			os.Stderr = logF
 		}
-		if err := RunServer(cfg); err != nil {
+		if err := chowkidar.RunServer(cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "server error:", err)
 			os.Exit(1)
 		}
@@ -423,7 +425,7 @@ func cmdServe(args []string) {
 	}
 
 	if *foreground {
-		if err := RunServer(cfg); err != nil {
+		if err := chowkidar.RunServer(cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "server error:", err)
 			os.Exit(1)
 		}
@@ -527,7 +529,7 @@ func cmdRegister(args []string) {
 		os.Exit(2)
 	}
 	agentID := pos[0]
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	if _, err := c.Register(agentID, *label); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -568,7 +570,7 @@ func cmdInit(args []string) {
 		os.Exit(1)
 	}
 
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 
 	// Register the agent with the server.
 	if _, err := c.Register(agentID, *name); err != nil {
@@ -590,7 +592,7 @@ func cmdInit(args []string) {
 
 	job, err := c.Claim(*project, resource, agentID, pid)
 	if err != nil {
-		var ce *ConflictError
+		var ce *chowkidar.ConflictError
 		if ok := errorAs(err, &ce); ok {
 			holder := ce.Holder
 			if holder == nil {
@@ -601,9 +603,9 @@ func cmdInit(args []string) {
 					label = ce.Agent.SessionLabel
 				}
 				if label != "" {
-					fmt.Printf("BUSY: held by %s (%s) since %s\n", holder.AgentID, label, relTime(holder.ClaimedAt))
+					fmt.Printf("BUSY: held by %s (%s) since %s\n", holder.AgentID, label, chowkidar.RelTime(holder.ClaimedAt))
 				} else {
-					fmt.Printf("BUSY: held by %s since %s\n", holder.AgentID, relTime(holder.ClaimedAt))
+					fmt.Printf("BUSY: held by %s since %s\n", holder.AgentID, chowkidar.RelTime(holder.ClaimedAt))
 				}
 			}
 			os.Exit(1)
@@ -641,10 +643,10 @@ func cmdClaim(args []string) {
 		pid = os.Getppid()
 	}
 
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	job, err := c.Claim(*project, resource, agentID, pid)
 	if err != nil {
-		var ce *ConflictError
+		var ce *chowkidar.ConflictError
 		if ok := errorAs(err, &ce); ok {
 			holder := ce.Holder
 			if holder == nil {
@@ -655,9 +657,9 @@ func cmdClaim(args []string) {
 					label = ce.Agent.SessionLabel
 				}
 				if label != "" {
-					fmt.Printf("BUSY: held by %s (%s) since %s\n", holder.AgentID, label, relTime(holder.ClaimedAt))
+					fmt.Printf("BUSY: held by %s (%s) since %s\n", holder.AgentID, label, chowkidar.RelTime(holder.ClaimedAt))
 				} else {
-					fmt.Printf("BUSY: held by %s since %s\n", holder.AgentID, relTime(holder.ClaimedAt))
+					fmt.Printf("BUSY: held by %s since %s\n", holder.AgentID, chowkidar.RelTime(holder.ClaimedAt))
 				}
 			}
 			os.Exit(1)
@@ -671,8 +673,8 @@ func cmdClaim(args []string) {
 // errorAs checks if err matches target using type assertions.
 func errorAs(err error, target any) bool {
 	switch t := target.(type) {
-	case **ConflictError:
-		ce, ok := err.(*ConflictError)
+	case **chowkidar.ConflictError:
+		ce, ok := err.(*chowkidar.ConflictError)
 		if ok {
 			*t = ce
 			return true
@@ -699,7 +701,7 @@ func cmdTouch(args []string) {
 		fmt.Fprintln(os.Stderr, "no agent-id found; run 'ck init <resource>' first or use --as <id>")
 		os.Exit(1)
 	}
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	if _, err := c.Touch(*project, pos[0], agentID); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -725,7 +727,7 @@ func cmdRelease(args []string) {
 		fmt.Fprintln(os.Stderr, "no agent-id found; run 'ck init <resource>' first or use --as <id>")
 		os.Exit(1)
 	}
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	if err := c.Release(*project, pos[0], agentID); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -754,7 +756,7 @@ func cmdDone(args []string) {
 		os.Exit(1)
 	}
 
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	done, err := c.Done(*project, resource, agentID, *note)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -786,7 +788,7 @@ func cmdWho(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: ck who <resource>")
 		os.Exit(2)
 	}
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	job, err := c.GetJob(*project, pos[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -805,10 +807,10 @@ func cmdWho(args []string) {
 		}
 	}
 	base := fmt.Sprintf("held by %s (pid %d) in %s, claimed %s, last seen %s",
-		job.AgentID, job.PID, job.Project, relTime(job.ClaimedAt), relTime(job.LastSeen))
+		job.AgentID, job.PID, job.Project, chowkidar.RelTime(job.ClaimedAt), chowkidar.RelTime(job.LastSeen))
 	if label != "" {
 		base = fmt.Sprintf("held by %s (%s) (pid %d) in %s, claimed %s, last seen %s",
-			job.AgentID, label, job.PID, job.Project, relTime(job.ClaimedAt), relTime(job.LastSeen))
+			job.AgentID, label, job.PID, job.Project, chowkidar.RelTime(job.ClaimedAt), chowkidar.RelTime(job.LastSeen))
 	}
 	fmt.Println(base)
 }
@@ -820,7 +822,7 @@ func cmdList(args []string) {
 	_, _ = parseCommand(fs, args)
 	*server = resolveServerURL(*server)
 
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	jobs, err := c.ListJobs(*project)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -844,7 +846,7 @@ func cmdList(args []string) {
 		if l := labels[j.AgentID]; l != "" {
 			holder += fmt.Sprintf(" (%s)", l)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", j.Project, j.Resource, holder, j.PID, relTime(j.ClaimedAt), relTime(j.LastSeen))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", j.Project, j.Resource, holder, j.PID, chowkidar.RelTime(j.ClaimedAt), chowkidar.RelTime(j.LastSeen))
 	}
 	w.Flush()
 }
@@ -858,7 +860,7 @@ func cmdHistory(args []string) {
 	*server = resolveServerURL(*server)
 	*project = detectProject(*project)
 
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	done, err := c.ListDone(*project, *limit)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -872,7 +874,7 @@ func cmdHistory(args []string) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "PROJECT\tRESOURCE\tAGENT\tFINISHED\tDURATION\tNOTE")
 	for _, d := range done {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", d.Project, d.Resource, d.AgentID, relTime(d.FinishedAt), formatDuration(d.DurationSec), d.Note)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", d.Project, d.Resource, d.AgentID, chowkidar.RelTime(d.FinishedAt), chowkidar.FormatDuration(d.DurationSec), d.Note)
 	}
 	w.Flush()
 }
@@ -883,7 +885,7 @@ func cmdAgents(args []string) {
 	_, _ = parseCommand(fs, args)
 	*server = resolveServerURL(*server)
 
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	agents, err := c.ListAgents()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -897,7 +899,7 @@ func cmdAgents(args []string) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "AGENT\tLABEL\tLAST SEEN")
 	for _, a := range agents {
-		fmt.Fprintf(w, "%s\t%s\t%s\n", a.AgentID, a.SessionLabel, relTime(a.LastSeen))
+		fmt.Fprintf(w, "%s\t%s\t%s\n", a.AgentID, a.SessionLabel, chowkidar.RelTime(a.LastSeen))
 	}
 	w.Flush()
 }
@@ -909,7 +911,7 @@ func cmdEvents(args []string) {
 	_, _ = parseCommand(fs, args)
 	*server = resolveServerURL(*server)
 
-	c := NewClient(*server)
+	c := chowkidar.NewClient(*server)
 	events, err := c.ListEvents(*limit)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -923,16 +925,7 @@ func cmdEvents(args []string) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "TIME\tKIND\tAGENT\tRESOURCE\tDETAIL")
 	for _, e := range events {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", relTime(e.TS), e.Kind, e.AgentID, e.Resource, e.Detail)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", chowkidar.RelTime(e.TS), e.Kind, e.AgentID, e.Resource, e.Detail)
 	}
 	w.Flush()
-}
-
-// defaultDBPath returns ~/.chowkidar/state.json.
-func defaultDBPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = "."
-	}
-	return filepath.Join(home, ".chowkidar", "state.json")
 }

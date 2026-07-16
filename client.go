@@ -1,4 +1,4 @@
-package main
+package chowkidar
 
 import (
 	"bytes"
@@ -39,7 +39,7 @@ func NewClient(baseURL string) *Client {
 	}
 }
 
-func (c *Client) do(method, path string, body any, out any) (*http.Response, []byte, error) {
+func (c *Client) Do(method, path string, body any, out any) (*http.Response, []byte, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -84,7 +84,7 @@ func (c *Client) do(method, path string, body any, out any) (*http.Response, []b
 // Register tells the server an agent exists.
 func (c *Client) Register(agentID, sessionLabel string) (*Agent, error) {
 	var out Agent
-	_, _, err := c.do("POST", "/api/agents/register", map[string]string{
+	_, _, err := c.Do("POST", "/api/agents/register", map[string]string{
 		"agent_id":      agentID,
 		"session_label": sessionLabel,
 	}, &out)
@@ -97,7 +97,7 @@ func (c *Client) Register(agentID, sessionLabel string) (*Agent, error) {
 // Claim tries to take ownership of a resource.
 func (c *Client) Claim(project, resource, agentID string, pid int) (*Job, error) {
 	var out Job
-	resp, data, err := c.do("POST", "/api/jobs/claim", map[string]any{
+	resp, data, err := c.Do("POST", "/api/jobs/claim", map[string]any{
 		"project":  project,
 		"resource": resource,
 		"agent_id": agentID,
@@ -122,7 +122,7 @@ func (c *Client) Claim(project, resource, agentID string, pid int) (*Job, error)
 // Touch updates a held resource's last-seen timestamp.
 func (c *Client) Touch(project, resource, agentID string) (*Job, error) {
 	var out Job
-	resp, _, err := c.do("POST", "/api/jobs/touch", map[string]any{
+	resp, _, err := c.Do("POST", "/api/jobs/touch", map[string]any{
 		"project":  project,
 		"resource": resource,
 		"agent_id": agentID,
@@ -138,7 +138,7 @@ func (c *Client) Touch(project, resource, agentID string) (*Job, error) {
 
 // Release drops a claim.
 func (c *Client) Release(project, resource, agentID string) error {
-	resp, data, err := c.do("POST", "/api/jobs/release", map[string]any{
+	resp, data, err := c.Do("POST", "/api/jobs/release", map[string]any{
 		"project":  project,
 		"resource": resource,
 		"agent_id": agentID,
@@ -156,7 +156,7 @@ func (c *Client) Release(project, resource, agentID string) error {
 func (c *Client) GetJob(project, resource string) (*Job, error) {
 	var out Job
 	u := fmt.Sprintf("/api/jobs/lookup?project=%s&resource=%s", url.QueryEscape(project), url.QueryEscape(resource))
-	resp, data, err := c.do("GET", u, nil, &out)
+	resp, data, err := c.Do("GET", u, nil, &out)
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			return nil, nil
@@ -173,7 +173,7 @@ func (c *Client) ListJobs(project string) ([]*Job, error) {
 	if project != "" {
 		u += "?project=" + url.QueryEscape(project)
 	}
-	_, _, err := c.do("GET", u, nil, &out)
+	_, _, err := c.Do("GET", u, nil, &out)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,7 @@ func (c *Client) ListJobs(project string) ([]*Job, error) {
 // ListAgents returns all registered agents.
 func (c *Client) ListAgents() ([]*Agent, error) {
 	var out []*Agent
-	_, _, err := c.do("GET", "/api/agents", nil, &out)
+	_, _, err := c.Do("GET", "/api/agents", nil, &out)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +196,7 @@ func (c *Client) RemoveJob(project, resource string) (bool, error) {
 		Removed bool `json:"removed"`
 	}
 	u := fmt.Sprintf("/api/jobs/lookup?project=%s&resource=%s", url.QueryEscape(project), url.QueryEscape(resource))
-	_, _, err := c.do("DELETE", u, nil, &out)
+	_, _, err := c.Do("DELETE", u, nil, &out)
 	if err != nil {
 		return false, err
 	}
@@ -212,7 +212,7 @@ func (c *Client) ClearJobs(project string) (int, error) {
 	if project != "" {
 		u += "?project=" + url.QueryEscape(project)
 	}
-	_, _, err := c.do("POST", u, nil, &out)
+	_, _, err := c.Do("POST", u, nil, &out)
 	if err != nil {
 		return 0, err
 	}
@@ -228,7 +228,7 @@ type PruneResult struct {
 // PruneAgents manually prunes idle agents.
 func (c *Client) PruneAgents(maxAge float64) (*PruneResult, error) {
 	var out PruneResult
-	_, _, err := c.do("POST", "/api/agents/prune", map[string]float64{
+	_, _, err := c.Do("POST", "/api/agents/prune", map[string]float64{
 		"max_age": maxAge,
 	}, &out)
 	if err != nil {
@@ -241,7 +241,7 @@ func (c *Client) PruneAgents(maxAge float64) (*PruneResult, error) {
 func (c *Client) ListEvents(limit int) ([]Event, error) {
 	u := fmt.Sprintf("/api/events?limit=%s", strconv.Itoa(limit))
 	var out []Event
-	_, _, err := c.do("GET", u, nil, &out)
+	_, _, err := c.Do("GET", u, nil, &out)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +251,7 @@ func (c *Client) ListEvents(limit int) ([]Event, error) {
 // Done reports a completed resource claim.
 func (c *Client) Done(project, resource, agentID, note string) (*DoneTask, error) {
 	var out DoneTask
-	_, _, err := c.do("POST", "/api/jobs/done", map[string]any{
+	_, _, err := c.Do("POST", "/api/jobs/done", map[string]any{
 		"project":  project,
 		"resource": resource,
 		"agent_id": agentID,
@@ -277,7 +277,7 @@ func (c *Client) ListDone(project string, limit int) ([]DoneTask, error) {
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
-	_, _, err := c.do("GET", u, nil, &out)
+	_, _, err := c.Do("GET", u, nil, &out)
 	if err != nil {
 		return nil, err
 	}
