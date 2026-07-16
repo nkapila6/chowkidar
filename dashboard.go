@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -67,11 +68,11 @@ func renderDashboard(store *Store, staleSec float64) string {
 	<h1>chowkidar</h1>
 	<h3>` + html.EscapeString(subtitle) + `</h3>
 
-	<h2>` + fmt.Sprintf("%d active jobs", len(jobs)) + `</h2>
-` + renderJobs(jobs, agents, staleSec) + `
+	<h2>` + fmt.Sprintf("%d active jobs across %d projects", len(jobs), len(projects)) + `</h2>
+` + renderJobsByProject(jobs, agents, staleSec) + `
 
 	<h2>recently completed</h2>
-` + renderDone(done) + `
+` + renderDoneByProject(done, 20) + `
 
 	<h2>agents</h2>
 ` + renderAgents(agents) + `
@@ -83,7 +84,7 @@ func renderDashboard(store *Store, staleSec float64) string {
 	return buf
 }
 
-func renderJobs(jobs []*Job, agents []*Agent, staleSec float64) string {
+func renderJobsByProject(jobs []*Job, agents []*Agent, staleSec float64) string {
 	if len(jobs) == 0 {
 		return `<p class="empty">(no active jobs)</p>`
 	}
@@ -92,37 +93,73 @@ func renderJobs(jobs []*Job, agents []*Agent, staleSec float64) string {
 		agentLabels[a.AgentID] = a.SessionLabel
 	}
 
-	buf := `<table>
-<tr><th>Project</th><th>Resource</th><th>Holder</th><th>PID</th><th>Claimed</th><th>Last Seen</th></tr>`
+	// Group by project.
+	byProject := make(map[string][]*Job)
 	for _, j := range jobs {
-		label := agentLabels[j.AgentID]
-		holder := html.EscapeString(j.AgentID)
-		if label != "" {
-			holder += fmt.Sprintf(" <span class=\"muted\">(%s)</span>", html.EscapeString(label))
-		}
-		lsClass := "muted"
-		if staleSec > 0 && time.Since(time.Unix(0, int64(j.LastSeen*1e9))).Seconds() > staleSec*0.75 {
-			lsClass = "warn"
-		}
-		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td class=\"muted\">%s</td><td class=\"%s\">%s</td></tr>",
-			html.EscapeString(j.Project), html.EscapeString(j.Resource), holder, j.PID, RelTime(j.ClaimedAt), lsClass, RelTime(j.LastSeen))
+		byProject[j.Project] = append(byProject[j.Project], j)
 	}
-	buf += `</table>`
-	return buf
+
+	// Sort project names.
+	projects := make([]string, 0, len(byProject))
+	for p := range byProject {
+		projects = append(projects, p)
+	}
+	sort.Strings(projects)
+
+	var buf strings.Builder
+	for _, p := range projects {
+		group := byProject[p]
+		buf.WriteString(fmt.Sprintf("<h2>%s (%d active jobs)</h2>\n", html.EscapeString(p), len(group)))
+		buf.WriteString(`<table>
+<tr><th>Resource</th><th>Holder</th><th>PID</th><th>Claimed</th><th>Last Seen</th></tr>`)
+		for _, j := range group {
+			label := agentLabels[j.AgentID]
+			holder := html.EscapeString(j.AgentID)
+			if label != "" {
+				holder += fmt.Sprintf(" <span class=\"muted\">(%s)</span>", html.EscapeString(label))
+			}
+			lsClass := "muted"
+			if staleSec > 0 && time.Since(time.Unix(0, int64(j.LastSeen*1e9))).Seconds() > staleSec*0.75 {
+				lsClass = "warn"
+			}
+			buf.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%d</td><td class=\"muted\">%s</td><td class=\"%s\">%s</td></tr>",
+				html.EscapeString(j.Resource), holder, j.PID, RelTime(j.ClaimedAt), lsClass, RelTime(j.LastSeen)))
+		}
+		buf.WriteString(`</table>`)
+	}
+	return buf.String()
 }
 
-func renderDone(done []DoneTask) string {
+func renderDoneByProject(done []DoneTask, limit int) string {
 	if len(done) == 0 {
 		return `<p class="empty">(no completed tasks yet)</p>`
 	}
-	buf := `<table>
-<tr><th>Project</th><th>Resource</th><th>Agent</th><th>Finished</th><th>Duration</th><th>Note</th></tr>`
+	// Group by project.
+	byProject := make(map[string][]DoneTask)
 	for _, d := range done {
-		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td><td>%s</td></tr>",
-			html.EscapeString(d.Project), html.EscapeString(d.Resource), html.EscapeString(d.AgentID), RelTime(d.FinishedAt), FormatDuration(d.DurationSec), html.EscapeString(d.Note))
+		byProject[d.Project] = append(byProject[d.Project], d)
 	}
-	buf += `</table>`
-	return buf
+
+	// Sort project names.
+	projects := make([]string, 0, len(byProject))
+	for p := range byProject {
+		projects = append(projects, p)
+	}
+	sort.Strings(projects)
+
+	var buf strings.Builder
+	for _, p := range projects {
+		group := byProject[p]
+		buf.WriteString(fmt.Sprintf("<h3>%s (%d completed)</h3>\n", html.EscapeString(p), len(group)))
+		buf.WriteString(`<table>
+<tr><th>Resource</th><th>Agent</th><th>Finished</th><th>Duration</th><th>Note</th></tr>`)
+		for _, d := range group {
+			buf.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td><td>%s</td></tr>",
+				html.EscapeString(d.Resource), html.EscapeString(d.AgentID), RelTime(d.FinishedAt), FormatDuration(d.DurationSec), html.EscapeString(d.Note)))
+		}
+		buf.WriteString(`</table>`)
+	}
+	return buf.String()
 }
 
 func renderAgents(agents []*Agent) string {
