@@ -31,6 +31,12 @@ Or build locally:
 go build -o ck .
 ```
 
+## Worker workspaces
+
+`ck init <resource>` creates a worker workspace -- a `.workers/<name>-<id>/` folder with a `.agent-id` file inside. All `ck` commands run from inside that folder (or any subdirectory) auto-discover the agent-id. No `--as` needed.
+
+The workspace also serves as an isolated scratch area for the worker. Add `.workers/` to your project's `.gitignore`.
+
 ## Usage
 
 Start the daemon:
@@ -55,7 +61,21 @@ ck serve stop       # stop the daemon
 ck serve restart    # stop then start
 ```
 
-From any agent (in any repo):
+Initialize a worker workspace and claim a resource:
+
+```
+ck init paper-bioprobench
+# -> agent_id: opencode-a1b2c3d4
+# -> workspace: .workers/opencode-a1b2c3d4
+# -> claimed: icmlhf/paper-bioprobench (pid 12345)
+
+cd .workers/opencode-a1b2c3d4
+ck who paper-bioprobench          # no --as needed
+ck touch paper-bioprobench        # no --as needed
+ck done paper-bioprobench --note "4/5 claims verified"
+```
+
+From any agent (in any repo) with an explicit id:
 
 ```
 # claim a resource in the current project
@@ -82,8 +102,6 @@ held by agent-alpha (pid 12345) in icmlhf, claimed 2s ago, last seen just now
 done: icmlhf/paper-bioprobench (took 3m 24s)
 ```
 
-If `--as` is omitted on `claim`, `ck` generates an agent id like `agent-a1b2c3d4` and prints it so the caller can capture it.
-
 The default PID used by `ck claim` is the caller's parent process (`os.Getppid()`), so the job auto-releases if the agent that spawned `ck` dies. To track a different process, use `--pid N`. To disable PID-based auto-release and rely only on staleness or manual removal, use `--pid 0`.
 
 ## Config
@@ -92,6 +110,7 @@ The default PID used by `ck claim` is the caller's parent process (`os.Getppid()
 - `--server URL` flag on any CLI command overrides all other discovery.
 - `CHOWKIDAR_PROJECT` overrides auto-detected project name.
 - `--project X` overrides project for a single command.
+- `.agent-id` file in cwd or parent directories auto-discovers the agent id (written by `ck init`).
 - Default port is 8765.
 
 ## State
@@ -125,6 +144,7 @@ The sweeper runs every 5 seconds, always. There is no flag to disable it; it is 
 - `ck serve stop` - stop the daemon.
 - `ck serve restart` - restart the daemon.
 - `ck register` - register an agent.
+- `ck init` - create a worker workspace with a persisted agent-id.
 - `ck claim` - claim a resource.
 - `ck touch` - update a claim's last-seen timestamp.
 - `ck release` - drop a claim.

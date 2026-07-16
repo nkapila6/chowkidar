@@ -33,11 +33,26 @@ go build -o ck .
 the child PID to `~/.chowkidar/pid`. Use `--foreground` or `-f` to block for
 debugging.
 
+`ck init <resource>` creates a worker workspace with a persisted agent-id:
+
+```
+./ck init paper-foo
+# -> agent_id: opencode-a1b2c3d4
+# -> workspace: .workers/opencode-a1b2c3d4
+# -> claimed: ck-test/paper-foo (pid 12345)
+```
+
 ## How it works
 
 One global server per machine. The server holds in-memory state guarded by a
 `sync.RWMutex` and persists to `~/.chowkidar/state.json` every 10s if dirty
 (and on every mutating call, and on clean shutdown via SIGINT/SIGTERM).
+
+Agent-id persistence via `.agent-id` file: `ck init <resource>` creates a
+`.workers/<name>-<id>/` folder with a `.agent-id` file inside. All `ck`
+commands auto-discover the agent-id by walking up from cwd looking for
+`.agent-id`. This prevents LLM hallucination and forgetting of agent ids.
+The `--as` flag still works as an explicit override.
 
 Four data structures:
 - **agents** - map[agent_id]*Agent. Registered once, reused across claims.
@@ -93,6 +108,12 @@ the done task is still recorded but duration is 0.
 - **Daemon via re-execution with Setpgid.** Go has no fork. Re-exec avoids
   double-start and lets the child survive terminal close. Setpgid prevents the
   child from receiving SIGHUP when the parent's pty closes.
+- **Agent-id persistence via .agent-id file.** Prevents LLM hallucination and
+  forgetting of agent ids. The id is written to a file by `ck init` and
+  auto-discovered by all subsequent commands via directory walk-up. The `--as`
+  flag remains as an explicit override. This replaces the old auto-generation
+  behavior in `ck claim` which produced unpredictable ids that agents could
+  not reliably recall.
 
 ## Gotchas
 
@@ -122,13 +143,18 @@ the done task is still recorded but duration is 0.
 mkdir -p /tmp/ck-test && cd /tmp/ck-test
 git init .                      # optional, gives project "ck-test"
 ck serve --port 8765
-ck claim foo --as bot1
-ck who foo
-ck claim foo --as bot2          # BUSY, exit 1
-ck done foo --as bot1 --note "finished"
+ck init foo                     # creates .workers/opencode-<id>/, claims foo
+cd .workers/opencode-*/         # agent-id auto-discovered from .agent-id
+ck who foo                      # no --as needed
+ck touch foo                    # no --as needed
+ck done foo --note "finished"   # no --as needed
+cd /tmp/ck-test
+ck claim bar --as bot1          # explicit --as still works
+ck who bar
+ck claim bar --as bot2          # BUSY, exit 1
+ck done bar --as bot1 --note "finished"
 ck history
-ck release foo --as bot1
-ck rm foo                       # force remove if still held
+ck rm bar                       # force remove if still held
 ck clear                        # remove all jobs
 ck prune --max-age 0            # prune all idle agents
 ck serve stop

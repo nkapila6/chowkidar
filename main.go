@@ -219,6 +219,33 @@ func cmdPrune(args []string) {
 	}
 }
 
+// resolveAgentID finds the agent id from --as flag, .agent-id file in cwd
+// or parent dirs, or returns empty string if not found.
+func resolveAgentID(explicitFlag string) string {
+	if explicitFlag != "" {
+		return explicitFlag
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	for {
+		p := filepath.Join(dir, ".agent-id")
+		if data, err := os.ReadFile(p); err == nil {
+			id := strings.TrimSpace(string(data))
+			if id != "" {
+				return id
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
 func genAgentID() string {
 	b := make([]byte, 4)
 	if _, err := rand.Read(b); err != nil {
@@ -226,6 +253,15 @@ func genAgentID() string {
 		return fmt.Sprintf("agent-%x", time.Now().UnixNano())
 	}
 	return "agent-" + hex.EncodeToString(b)
+}
+
+// genAgentIDWithPrefix generates an agent id with a given name prefix.
+func genAgentIDWithPrefix(name string) string {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%s-%x", name, time.Now().UnixNano())
+	}
+	return name + "-" + hex.EncodeToString(b)
 }
 
 func usage() string {
@@ -242,14 +278,19 @@ Subcommands:
         Stop if running, then start again.
   register <agent_id> [--label ...] [--server URL]
         Register an agent.
+  init <resource> [--name opencode] [--no-claim] [--pid N] [--project X]
+        [--server URL]
+        Create a worker workspace with a persisted agent-id and optionally
+        claim the resource. Subsequent ck commands in the workspace
+        auto-discover the agent-id.
   claim <resource> [--as <agent_id>] [--pid N] [--project X] [--server URL]
         Try to claim a resource. Exits 1 if busy. Default pid is caller's
         ppid; use --pid 0 to disable pid-based auto-release.
-  touch <resource> --as <agent_id> [--project X] [--server URL]
+  touch <resource> [--as <agent_id>] [--project X] [--server URL]
         Update last-seen for a held claim. Used for long-running tasks.
-  release <resource> --as <agent_id> [--project X] [--server URL]
+  release <resource> [--as <agent_id>] [--project X] [--server URL]
         Release a claim.
-  done <resource> --as <agent_id> [--note "..."] [--project X] [--server URL]
+  done <resource> [--as <agent_id>] [--note "..."] [--project X] [--server URL]
         Mark a resource as finished. Releases it if held.
   who <resource> [--project X] [--server URL]
         Show who holds a resource, or "free".
@@ -272,6 +313,7 @@ Config:
   CHOWKIDAR_URL     Server URL (default http://127.0.0.1:8765).
   CHOWKIDAR_PROJECT Override auto-detected project name.
   --project X       Override project for a single command.
+  .agent-id         Auto-discovered agent id (written by ck init).
 `
 }
 
@@ -292,6 +334,8 @@ func main() {
 		cmdServe(os.Args[2:])
 	case "register":
 		cmdRegister(os.Args[2:])
+	case "init":
+		cmdInit(os.Args[2:])
 	case "claim":
 		cmdClaim(os.Args[2:])
 	case "touch":
@@ -491,6 +535,85 @@ func cmdRegister(args []string) {
 	fmt.Println("registered:", agentID)
 }
 
+func cmdInit(args []string) {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	name := fs.String("name", "opencode", "agent name prefix")
+	noClaim := fs.Bool("no-claim", false, "do not claim the resource")
+	pidFlag := fs.Int("pid", -1, "owning process pid (default caller's ppid; 0 disables pid liveness)")
+	project := fs.String("project", "", "project name")
+	server := fs.String("server", "", "server URL")
+	pos, _ := parseCommand(fs, args)
+	*server = resolveServerURL(*server)
+	*project = detectProject(*project)
+
+	if len(pos) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: ck init <resource> [--name opencode] [--no-claim] [--pid N] [--project X]")
+		os.Exit(2)
+	}
+	resource := pos[0]
+
+	agentID := genAgentIDWithPrefix(*name)
+
+	// Create workspace folder.
+	workspace := filepath.Join(".workers", agentID)
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		fmt.Fprintln(os.Stderr, "error: create workspace:", err)
+		os.Exit(1)
+	}
+
+	// Write .agent-id file.
+	agentIDPath := filepath.Join(workspace, ".agent-id")
+	if err := os.WriteFile(agentIDPath, []byte(agentID+"\n"), 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, "error: write .agent-id:", err)
+		os.Exit(1)
+	}
+
+	c := NewClient(*server)
+
+	// Register the agent with the server.
+	if _, err := c.Register(agentID, *name); err != nil {
+		fmt.Fprintln(os.Stderr, "error: register agent:", err)
+		os.Exit(1)
+	}
+
+	fmt.Println("agent_id:", agentID)
+	fmt.Println("workspace:", workspace)
+
+	if *noClaim {
+		return
+	}
+
+	pid := *pidFlag
+	if pid < 0 {
+		pid = os.Getppid()
+	}
+
+	job, err := c.Claim(*project, resource, agentID, pid)
+	if err != nil {
+		var ce *ConflictError
+		if ok := errorAs(err, &ce); ok {
+			holder := ce.Holder
+			if holder == nil {
+				fmt.Println("BUSY")
+			} else {
+				label := ""
+				if ce.Agent != nil {
+					label = ce.Agent.SessionLabel
+				}
+				if label != "" {
+					fmt.Printf("BUSY: held by %s (%s) since %s\n", holder.AgentID, label, relTime(holder.ClaimedAt))
+				} else {
+					fmt.Printf("BUSY: held by %s since %s\n", holder.AgentID, relTime(holder.ClaimedAt))
+				}
+			}
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("claimed: %s/%s (pid %d)\n", job.Project, job.Resource, job.PID)
+}
+
 func cmdClaim(args []string) {
 	fs := flag.NewFlagSet("claim", flag.ExitOnError)
 	as := fs.String("as", "", "agent id")
@@ -507,27 +630,19 @@ func cmdClaim(args []string) {
 	}
 	resource := pos[0]
 
+	agentID := resolveAgentID(*as)
+	if agentID == "" {
+		fmt.Fprintln(os.Stderr, "no agent-id found; run 'ck init <resource>' first or use --as <id>")
+		os.Exit(1)
+	}
+
 	pid := *pidFlag
 	if pid < 0 {
 		pid = os.Getppid()
 	}
 
-	generated := false
-	if *as == "" {
-		*as = genAgentID()
-		generated = true
-		fmt.Println("agent_id:", *as)
-	}
-
 	c := NewClient(*server)
-	if generated {
-		// Ensure the agent exists with a friendly label.
-		if _, err := c.Register(*as, ""); err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
-			os.Exit(1)
-		}
-	}
-	job, err := c.Claim(*project, resource, *as, pid)
+	job, err := c.Claim(*project, resource, agentID, pid)
 	if err != nil {
 		var ce *ConflictError
 		if ok := errorAs(err, &ce); ok {
@@ -575,12 +690,17 @@ func cmdTouch(args []string) {
 	*server = resolveServerURL(*server)
 	*project = detectProject(*project)
 
-	if len(pos) < 1 || *as == "" {
-		fmt.Fprintln(os.Stderr, "usage: ck touch <resource> --as <agent_id>")
+	if len(pos) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: ck touch <resource> [--as <agent_id>]")
 		os.Exit(2)
 	}
+	agentID := resolveAgentID(*as)
+	if agentID == "" {
+		fmt.Fprintln(os.Stderr, "no agent-id found; run 'ck init <resource>' first or use --as <id>")
+		os.Exit(1)
+	}
 	c := NewClient(*server)
-	if _, err := c.Touch(*project, pos[0], *as); err != nil {
+	if _, err := c.Touch(*project, pos[0], agentID); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -596,12 +716,17 @@ func cmdRelease(args []string) {
 	*server = resolveServerURL(*server)
 	*project = detectProject(*project)
 
-	if len(pos) < 1 || *as == "" {
-		fmt.Fprintln(os.Stderr, "usage: ck release <resource> --as <agent_id>")
+	if len(pos) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: ck release <resource> [--as <agent_id>]")
 		os.Exit(2)
 	}
+	agentID := resolveAgentID(*as)
+	if agentID == "" {
+		fmt.Fprintln(os.Stderr, "no agent-id found; run 'ck init <resource>' first or use --as <id>")
+		os.Exit(1)
+	}
 	c := NewClient(*server)
-	if err := c.Release(*project, pos[0], *as); err != nil {
+	if err := c.Release(*project, pos[0], agentID); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -618,14 +743,19 @@ func cmdDone(args []string) {
 	*server = resolveServerURL(*server)
 	*project = detectProject(*project)
 
-	if len(pos) < 1 || *as == "" {
-		fmt.Fprintln(os.Stderr, "usage: ck done <resource> --as <agent_id> [--note \"...\"]")
+	if len(pos) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: ck done <resource> [--as <agent_id>] [--note \"...\"]")
 		os.Exit(2)
 	}
 	resource := pos[0]
+	agentID := resolveAgentID(*as)
+	if agentID == "" {
+		fmt.Fprintln(os.Stderr, "no agent-id found; run 'ck init <resource>' first or use --as <id>")
+		os.Exit(1)
+	}
 
 	c := NewClient(*server)
-	done, err := c.Done(*project, resource, *as, *note)
+	done, err := c.Done(*project, resource, agentID, *note)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
