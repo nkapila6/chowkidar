@@ -20,10 +20,21 @@ type Agent struct {
 
 // Job is a resource claim with a time-to-live.
 type Job struct {
+	Project   string  `json:"project"`
 	Resource  string  `json:"resource"`
 	AgentID   string  `json:"agent_id"`
 	ClaimedAt float64 `json:"claimed_at"`
 	ExpiresAt float64 `json:"expires_at"`
+}
+
+// DoneTask records a completed resource claim.
+type DoneTask struct {
+	Project     string  `json:"project"`
+	Resource    string  `json:"resource"`
+	AgentID     string  `json:"agent_id"`
+	FinishedAt  float64 `json:"finished_at"`
+	DurationSec float64 `json:"duration_sec"`
+	Note        string  `json:"note"`
 }
 
 // Event is a single line in the audit trail.
@@ -44,11 +55,13 @@ type Store struct {
 
 	Agents map[string]*Agent `json:"agents"`
 	Jobs   map[string]*Job   `json:"jobs"`
+	Done   []DoneTask        `json:"done"`
 	Events []Event           `json:"events"`
 	nextID int64
 }
 
 const maxEvents = 500
+const maxDone = 1000
 
 func now() float64 {
 	return float64(time.Now().UnixNano()) / 1e9
@@ -58,6 +71,7 @@ func now() float64 {
 type storeState struct {
 	Agents map[string]*Agent `json:"agents"`
 	Jobs   map[string]*Job   `json:"jobs"`
+	Done   []DoneTask        `json:"done"`
 	Events []Event           `json:"events"`
 	NextID int64             `json:"next_id"`
 }
@@ -72,6 +86,7 @@ func NewStore(dbPath string) (*Store, error) {
 		dbPath: dbPath,
 		Agents: make(map[string]*Agent),
 		Jobs:   make(map[string]*Job),
+		Done:   make([]DoneTask, 0),
 		Events: make([]Event, 0),
 		nextID: 1,
 	}
@@ -113,9 +128,13 @@ func (s *Store) RegisterAgent(agentID, sessionLabel string) *Agent {
 	return a
 }
 
-// ClaimJob tries to take ownership of a resource.
+func jobKey(project, resource string) string {
+	return project + "/" + resource
+}
+
+// ClaimJob tries to take ownership of a resource in a project.
 // Returns (job, conflictHolder). If conflictHolder is non-nil, claim failed.
-func (s *Store) ClaimJob(resource, agentID string, ttlSec float64) (*Job, *Job) {
+func (s *Store) ClaimJob(project, resource, agentID string, ttlSec float64) (*Job, *Job) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -130,36 +149,39 @@ func (s *Store) ClaimJob(resource, agentID string, ttlSec float64) (*Job, *Job) 
 		s.logEvent(agentID, "", "register", "auto-registered via claim")
 	}
 
+	key := jobKey(project, resource)
 	now := now()
-	if existing, ok := s.Jobs[resource]; ok && existing.ExpiresAt > now {
+	if existing, ok := s.Jobs[key]; ok && existing.ExpiresAt > now {
 		if existing.AgentID == agentID {
 			existing.ExpiresAt = now + ttlSec
-			s.logEvent(agentID, resource, "claim", "renewed by same agent")
+			s.logEvent(agentID, project+"/"+resource, "claim", "renewed by same agent")
 			s.dirty = true
 			return existing, nil
 		}
-		s.logEvent(agentID, resource, "claim", "blocked by "+existing.AgentID)
+		s.logEvent(agentID, project+"/"+resource, "claim", "blocked by "+existing.AgentID)
 		return nil, existing
 	}
 
 	job := &Job{
+		Project:   project,
 		Resource:  resource,
 		AgentID:   agentID,
 		ClaimedAt: now,
 		ExpiresAt: now + ttlSec,
 	}
-	s.Jobs[resource] = job
-	s.logEvent(agentID, resource, "claim", "claimed")
+	s.Jobs[key] = job
+	s.logEvent(agentID, project+"/"+resource, "claim", "claimed")
 	s.dirty = true
 	return job, nil
 }
 
 // Heartbeat extends a job. Only the current holder can do it.
-func (s *Store) Heartbeat(resource, agentID string, ttlSec float64) (*Job, bool) {
+func (s *Store) Heartbeat(project, resource, agentID string, ttlSec float64) (*Job, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	job, ok := s.Jobs[resource]
+	key := jobKey(project, resource)
+	job, ok := s.Jobs[key]
 	if !ok || job.AgentID != agentID {
 		return nil, false
 	}
@@ -169,76 +191,89 @@ func (s *Store) Heartbeat(resource, agentID string, ttlSec float64) (*Job, bool)
 	if a, ok := s.Agents[agentID]; ok {
 		a.LastSeen = now
 	}
-	s.logEvent(agentID, resource, "heartbeat", "")
+	s.logEvent(agentID, project+"/"+resource, "heartbeat", "")
 	s.dirty = true
 	return job, true
 }
 
 // ReleaseJob drops a claim. Only the holder can release.
-func (s *Store) ReleaseJob(resource, agentID string) bool {
+func (s *Store) ReleaseJob(project, resource, agentID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	job, ok := s.Jobs[resource]
+	key := jobKey(project, resource)
+	job, ok := s.Jobs[key]
 	if !ok || job.AgentID != agentID {
 		return false
 	}
 
-	delete(s.Jobs, resource)
-	s.logEvent(agentID, resource, "release", "")
+	delete(s.Jobs, key)
+	s.logEvent(agentID, project+"/"+resource, "release", "")
 	s.dirty = true
 	return true
 }
 
 // RemoveJob force-removes a job regardless of holder. Returns true if one existed.
-func (s *Store) RemoveJob(resource string) bool {
+func (s *Store) RemoveJob(project, resource string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	job, ok := s.Jobs[resource]
+	key := jobKey(project, resource)
+	job, ok := s.Jobs[key]
 	if !ok {
 		return false
 	}
-	delete(s.Jobs, resource)
-	s.logEvent(job.AgentID, resource, "release", "forced")
+	delete(s.Jobs, key)
+	s.logEvent(job.AgentID, project+"/"+resource, "release", "forced")
 	s.dirty = true
 	return true
 }
 
-// ClearJobs removes all jobs. Returns the count removed.
-func (s *Store) ClearJobs() int {
+// ClearJobs removes jobs. If project is empty, all jobs; otherwise only that project.
+// Returns the count removed.
+func (s *Store) ClearJobs(project string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	n := len(s.Jobs)
-	for res, job := range s.Jobs {
-		s.logEvent(job.AgentID, res, "release", "cleared")
+	var keys []string
+	for key, job := range s.Jobs {
+		if project == "" || job.Project == project {
+			keys = append(keys, key)
+		}
 	}
-	s.Jobs = make(map[string]*Job)
+	for _, key := range keys {
+		job := s.Jobs[key]
+		delete(s.Jobs, key)
+		s.logEvent(job.AgentID, job.Project+"/"+job.Resource, "release", "cleared")
+	}
 	s.dirty = true
-	return n
+	return len(keys)
 }
 
-// GetJob returns a job by resource, even if expired. Caller decides meaning.
-func (s *Store) GetJob(resource string) *Job {
+// GetJob returns a job by project and resource, even if expired. Caller decides meaning.
+func (s *Store) GetJob(project, resource string) *Job {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.Jobs[resource]
+	return s.Jobs[jobKey(project, resource)]
 }
 
-// ListJobs returns jobs, optionally only active ones.
-func (s *Store) ListJobs(activeOnly bool) []*Job {
+// ListJobs returns jobs, optionally only active ones, optionally filtered by project.
+func (s *Store) ListJobs(project string, activeOnly bool) []*Job {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	now := now()
 	out := make([]*Job, 0, len(s.Jobs))
 	for _, j := range s.Jobs {
+		if project != "" && j.Project != project {
+			continue
+		}
 		if activeOnly && j.ExpiresAt <= now {
 			continue
 		}
 		// Return a shallow copy to avoid callers mutating stored state.
 		out = append(out, &Job{
+			Project:   j.Project,
 			Resource:  j.Resource,
 			AgentID:   j.AgentID,
 			ClaimedAt: j.ClaimedAt,
@@ -287,15 +322,74 @@ func (s *Store) ExpireJobs() []*Job {
 
 	now := now()
 	var expired []*Job
-	for res, job := range s.Jobs {
+	for key, job := range s.Jobs {
 		if job.ExpiresAt <= now {
 			expired = append(expired, job)
-			delete(s.Jobs, res)
-			s.logEvent(job.AgentID, res, "expire", "ttl expired")
+			delete(s.Jobs, key)
+			s.logEvent(job.AgentID, job.Project+"/"+job.Resource, "expire", "ttl expired")
 			s.dirty = true
 		}
 	}
 	return expired
+}
+
+// MarkDone records a completed task. If the agent holds the job, it is released.
+func (s *Store) MarkDone(project, resource, agentID, note string) (*DoneTask, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	t := now()
+	key := jobKey(project, resource)
+	var duration float64
+	held := false
+	if job, ok := s.Jobs[key]; ok {
+		duration = t - job.ClaimedAt
+		if job.AgentID == agentID {
+			delete(s.Jobs, key)
+			s.logEvent(agentID, project+"/"+resource, "release", "done")
+			held = true
+		} else {
+			s.logEvent(agentID, project+"/"+resource, "done", "note: "+note)
+		}
+	} else {
+		s.logEvent(agentID, project+"/"+resource, "done", "note: "+note)
+	}
+	if duration < 0 {
+		duration = 0
+	}
+
+	done := &DoneTask{
+		Project:     project,
+		Resource:    resource,
+		AgentID:     agentID,
+		FinishedAt:  t,
+		DurationSec: duration,
+		Note:        note,
+	}
+	s.Done = append(s.Done, *done)
+	if len(s.Done) > maxDone {
+		s.Done = s.Done[len(s.Done)-maxDone:]
+	}
+	s.dirty = true
+	return done, held
+}
+
+// ListDone returns recent done tasks, newest first. Empty project means all.
+func (s *Store) ListDone(project string, limit int) []DoneTask {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]DoneTask, 0, limit)
+	for i := len(s.Done) - 1; i >= 0; i-- {
+		if project != "" && s.Done[i].Project != project {
+			continue
+		}
+		out = append(out, s.Done[i])
+		if len(out) >= limit && limit > 0 {
+			break
+		}
+	}
+	return out
 }
 
 func (s *Store) logEvent(agentID, resource, kind, detail string) {
@@ -320,6 +414,7 @@ func (s *Store) Persist() error {
 	state := storeState{
 		Agents: s.Agents,
 		Jobs:   s.Jobs,
+		Done:   s.Done,
 		Events: s.Events,
 		NextID: s.nextID,
 	}
@@ -384,6 +479,11 @@ func (s *Store) LoadFromDisk() error {
 		s.Jobs = state.Jobs
 	} else {
 		s.Jobs = make(map[string]*Job)
+	}
+	if state.Done != nil {
+		s.Done = state.Done
+	} else {
+		s.Done = make([]DoneTask, 0)
 	}
 	if state.Events != nil {
 		s.Events = state.Events

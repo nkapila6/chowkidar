@@ -12,15 +12,16 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 // ServerConfig holds runtime settings.
 type ServerConfig struct {
-	Host   string
-	Port   int
-	DBPath string
-	MaxAge float64
-	Sweep  bool
+	Host    string
+	Port    int
+	DBPath  string
+	PidFile string
+	MaxAge  float64
+	Sweep   bool
 }
 
 // Server wraps the HTTP router and the store.
@@ -43,12 +44,14 @@ func (srv *Server) router() *http.ServeMux {
 	mux.HandleFunc("POST /api/jobs/heartbeat", srv.handleHeartbeat)
 	mux.HandleFunc("POST /api/jobs/release", srv.handleRelease)
 	mux.HandleFunc("GET /api/jobs", srv.handleListJobs)
-	mux.HandleFunc("GET /api/jobs/{resource}", srv.handleGetJob)
+	mux.HandleFunc("GET /api/jobs/lookup", srv.handleGetJob)
+	mux.HandleFunc("DELETE /api/jobs/lookup", srv.handleRemoveJob)
 	mux.HandleFunc("GET /api/agents", srv.handleListAgents)
 	mux.HandleFunc("GET /api/events", srv.handleListEvents)
-	mux.HandleFunc("DELETE /api/jobs/{resource}", srv.handleRemoveJob)
 	mux.HandleFunc("POST /api/jobs/clear", srv.handleClearJobs)
 	mux.HandleFunc("POST /api/agents/prune", srv.handlePruneAgents)
+	mux.HandleFunc("POST /api/jobs/done", srv.handleDone)
+	mux.HandleFunc("GET /api/done", srv.handleListDone)
 	return mux
 }
 
@@ -91,6 +94,7 @@ func (srv *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 func (srv *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Project  string  `json:"project"`
 		Resource string  `json:"resource"`
 		AgentID  string  `json:"agent_id"`
 		TTLSec   float64 `json:"ttl_sec"`
@@ -106,8 +110,11 @@ func (srv *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	if body.TTLSec <= 0 {
 		body.TTLSec = 600
 	}
+	if body.Project == "" {
+		body.Project = "default"
+	}
 
-	job, conflict := srv.store.ClaimJob(body.Resource, body.AgentID, body.TTLSec)
+	job, conflict := srv.store.ClaimJob(body.Project, body.Resource, body.AgentID, body.TTLSec)
 	_ = srv.store.Persist()
 	if conflict != nil {
 		holder := srv.store.Agents[conflict.AgentID]
@@ -127,6 +134,7 @@ func (srv *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 
 func (srv *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Project  string  `json:"project"`
 		Resource string  `json:"resource"`
 		AgentID  string  `json:"agent_id"`
 		TTLSec   float64 `json:"ttl_sec"`
@@ -138,8 +146,11 @@ func (srv *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if body.TTLSec <= 0 {
 		body.TTLSec = 600
 	}
+	if body.Project == "" {
+		body.Project = "default"
+	}
 
-	job, ok := srv.store.Heartbeat(body.Resource, body.AgentID, body.TTLSec)
+	job, ok := srv.store.Heartbeat(body.Project, body.Resource, body.AgentID, body.TTLSec)
 	_ = srv.store.Persist()
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_holder"})
@@ -150,6 +161,7 @@ func (srv *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 
 func (srv *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Project  string `json:"project"`
 		Resource string `json:"resource"`
 		AgentID  string `json:"agent_id"`
 	}
@@ -157,8 +169,11 @@ func (srv *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
+	if body.Project == "" {
+		body.Project = "default"
+	}
 
-	ok := srv.store.ReleaseJob(body.Resource, body.AgentID)
+	ok := srv.store.ReleaseJob(body.Project, body.Resource, body.AgentID)
 	_ = srv.store.Persist()
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_holder"})
@@ -168,13 +183,18 @@ func (srv *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 }
 
 func (srv *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
-	jobs := srv.store.ListJobs(true)
+	project := r.URL.Query().Get("project")
+	jobs := srv.store.ListJobs(project, true)
 	writeJSON(w, http.StatusOK, jobs)
 }
 
 func (srv *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
-	res := r.PathValue("resource")
-	job := srv.store.GetJob(res)
+	project := r.URL.Query().Get("project")
+	resource := r.URL.Query().Get("resource")
+	if project == "" {
+		project = "default"
+	}
+	job := srv.store.GetJob(project, resource)
 	if job == nil || job.ExpiresAt <= now() {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "free"})
 		return
@@ -199,14 +219,19 @@ func (srv *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (srv *Server) handleRemoveJob(w http.ResponseWriter, r *http.Request) {
-	res := r.PathValue("resource")
-	ok := srv.store.RemoveJob(res)
+	project := r.URL.Query().Get("project")
+	resource := r.URL.Query().Get("resource")
+	if project == "" {
+		project = "default"
+	}
+	ok := srv.store.RemoveJob(project, resource)
 	_ = srv.store.Persist()
 	writeJSON(w, http.StatusOK, map[string]bool{"removed": ok})
 }
 
 func (srv *Server) handleClearJobs(w http.ResponseWriter, r *http.Request) {
-	n := srv.store.ClearJobs()
+	project := r.URL.Query().Get("project")
+	n := srv.store.ClearJobs(project)
 	_ = srv.store.Persist()
 	writeJSON(w, http.StatusOK, map[string]int{"cleared": n})
 }
@@ -230,6 +255,42 @@ func (srv *Server) handlePruneAgents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (srv *Server) handleDone(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Project  string `json:"project"`
+		Resource string `json:"resource"`
+		AgentID  string `json:"agent_id"`
+		Note     string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if body.Resource == "" || body.AgentID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "resource and agent_id required"})
+		return
+	}
+	if body.Project == "" {
+		body.Project = "default"
+	}
+
+	done, _ := srv.store.MarkDone(body.Project, body.Resource, body.AgentID, body.Note)
+	_ = srv.store.Persist()
+	writeJSON(w, http.StatusOK, done)
+}
+
+func (srv *Server) handleListDone(w http.ResponseWriter, r *http.Request) {
+	project := r.URL.Query().Get("project")
+	limit := 50
+	if q := r.URL.Query().Get("limit"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	done := srv.store.ListDone(project, limit)
+	writeJSON(w, http.StatusOK, done)
+}
+
 // RunServer starts the HTTP server and blocks until shutdown.
 func RunServer(cfg ServerConfig) error {
 	if cfg.Host == "" {
@@ -239,7 +300,7 @@ func RunServer(cfg ServerConfig) error {
 		cfg.Port = 8765
 	}
 	if cfg.DBPath == "" {
-		cfg.DBPath = ".chowkidar/state.json"
+		cfg.DBPath = defaultDBPath()
 	}
 
 	store, err := NewStore(cfg.DBPath)
@@ -270,11 +331,7 @@ func RunServer(cfg ServerConfig) error {
 		done <- server.ListenAndServe()
 	}()
 
-	// Write endpoint file for auto-discovery.
 	endpointURL := fmt.Sprintf("http://%s", addr)
-	_ = os.MkdirAll(".chowkidar", 0o755)
-	_ = os.WriteFile(".chowkidar/endpoint", []byte(endpointURL+"\n"), 0o644)
-
 	fmt.Printf("chowkidar serving on %s\n", endpointURL)
 
 	sig := make(chan os.Signal, 1)
@@ -287,8 +344,9 @@ func RunServer(cfg ServerConfig) error {
 		defer shutdownCancel()
 		_ = server.Shutdown(shutdownCtx)
 		_ = store.Persist()
-		// Remove endpoint file on clean shutdown.
-		os.Remove(".chowkidar/endpoint")
+		if cfg.PidFile != "" {
+			_ = os.Remove(cfg.PidFile)
+		}
 	case err := <-done:
 		if err != nil && err != http.ErrServerClosed {
 			return err

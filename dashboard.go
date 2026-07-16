@@ -9,17 +9,26 @@ import (
 
 // renderDashboard returns a dark-themed HTML page showing board state.
 func renderDashboard(store *Store) string {
-	jobs := store.ListJobs(true)
+	jobs := store.ListJobs("", true)
 	agents := store.ListAgents()
 	events := store.ListEvents(20)
+	done := store.ListDone("", 20)
 
-	// Sort jobs by resource for stable display.
+	// Sort jobs by project then resource for stable display.
 	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].Project != jobs[j].Project {
+			return jobs[i].Project < jobs[j].Project
+		}
 		return jobs[i].Resource < jobs[j].Resource
 	})
 	sort.Slice(agents, func(i, j int) bool {
 		return agents[i].AgentID < agents[j].AgentID
 	})
+
+	projects := make(map[string]bool)
+	for _, j := range jobs {
+		projects[j.Project] = true
+	}
 
 	const style = `<style>
 		* { box-sizing: border-box; }
@@ -33,6 +42,7 @@ func renderDashboard(store *Store) string {
 		.muted { color: #888; }
 		.kind { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 4px; font-size: 0.8rem; font-weight: 600; text-transform: uppercase; }
 		.kind-claim { background: #1e472e; color: #7ee787; }
+		.kind-done { background: #1e472e; color: #7ee787; }
 		.kind-release { background: #1c3a5a; color: #79c0ff; }
 		.kind-expire { background: #4a1a1a; color: #ff9b9b; }
 		.kind-register { background: #3a3a4a; color: #b0b0b0; }
@@ -40,6 +50,8 @@ func renderDashboard(store *Store) string {
 		.kind-prune { background: #5a3a1a; color: #e67e22; }
 		.empty { color: #888; font-style: italic; }
 	</style>`
+
+	subtitle := fmt.Sprintf("agent job board - %d projects, %d active jobs", len(projects), len(jobs))
 
 	buf := `<!DOCTYPE html>
 <html lang="en">
@@ -52,10 +64,13 @@ func renderDashboard(store *Store) string {
 </head>
 <body>
 	<h1>chowkidar</h1>
-	<h3>agent job board</h3>
+	<h3>` + html.EscapeString(subtitle) + `</h3>
 
 	<h2>` + fmt.Sprintf("%d active jobs", len(jobs)) + `</h2>
 ` + renderJobs(jobs, agents) + `
+
+	<h2>recently completed</h2>
+` + renderDone(done) + `
 
 	<h2>agents</h2>
 ` + renderAgents(agents) + `
@@ -77,15 +92,29 @@ func renderJobs(jobs []*Job, agents []*Agent) string {
 	}
 
 	buf := `<table>
-<tr><th>Resource</th><th>Holder</th><th>Claimed</th><th>Expires In</th></tr>`
+<tr><th>Project</th><th>Resource</th><th>Holder</th><th>Claimed</th><th>Expires In</th></tr>`
 	for _, j := range jobs {
 		label := agentLabels[j.AgentID]
 		holder := html.EscapeString(j.AgentID)
 		if label != "" {
 			holder += fmt.Sprintf(" <span class=\"muted\">(%s)</span>", html.EscapeString(label))
 		}
-		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td></tr>",
-			html.EscapeString(j.Resource), holder, relTime(j.ClaimedAt), relFuture(j.ExpiresAt))
+		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td></tr>",
+			html.EscapeString(j.Project), html.EscapeString(j.Resource), holder, relTime(j.ClaimedAt), relFuture(j.ExpiresAt))
+	}
+	buf += `</table>`
+	return buf
+}
+
+func renderDone(done []DoneTask) string {
+	if len(done) == 0 {
+		return `<p class="empty">(no completed tasks yet)</p>`
+	}
+	buf := `<table>
+<tr><th>Project</th><th>Resource</th><th>Agent</th><th>Finished</th><th>Duration</th><th>Note</th></tr>`
+	for _, d := range done {
+		buf += fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td class=\"muted\">%s</td><td class=\"muted\">%s</td><td>%s</td></tr>",
+			html.EscapeString(d.Project), html.EscapeString(d.Resource), html.EscapeString(d.AgentID), relTime(d.FinishedAt), formatDuration(d.DurationSec), html.EscapeString(d.Note))
 	}
 	buf += `</table>`
 	return buf
@@ -154,4 +183,14 @@ func relFuture(ts float64) string {
 		return fmt.Sprintf("%dh left", int(d.Hours()))
 	}
 	return fmt.Sprintf("%dd left", int(d.Hours()/24))
+}
+
+func formatDuration(secs float64) string {
+	d := time.Duration(secs * float64(time.Second))
+	mins := int(d.Minutes())
+	rem := int(d.Seconds()) % 60
+	if mins > 0 {
+		return fmt.Sprintf("%dm %ds", mins, rem)
+	}
+	return fmt.Sprintf("%ds", int(d.Seconds()))
 }

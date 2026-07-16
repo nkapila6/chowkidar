@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -94,9 +95,10 @@ func (c *Client) Register(agentID, sessionLabel string) (*Agent, error) {
 }
 
 // Claim tries to take ownership of a resource.
-func (c *Client) Claim(resource, agentID string, ttlSec float64) (*Job, error) {
+func (c *Client) Claim(project, resource, agentID string, ttlSec float64) (*Job, error) {
 	var out Job
 	resp, data, err := c.do("POST", "/api/jobs/claim", map[string]any{
+		"project":  project,
 		"resource": resource,
 		"agent_id": agentID,
 		"ttl_sec":  ttlSec,
@@ -118,9 +120,10 @@ func (c *Client) Claim(resource, agentID string, ttlSec float64) (*Job, error) {
 }
 
 // Heartbeat renews a held resource.
-func (c *Client) Heartbeat(resource, agentID string, ttlSec float64) (*Job, error) {
+func (c *Client) Heartbeat(project, resource, agentID string, ttlSec float64) (*Job, error) {
 	var out Job
 	resp, _, err := c.do("POST", "/api/jobs/heartbeat", map[string]any{
+		"project":  project,
 		"resource": resource,
 		"agent_id": agentID,
 		"ttl_sec":  ttlSec,
@@ -135,8 +138,9 @@ func (c *Client) Heartbeat(resource, agentID string, ttlSec float64) (*Job, erro
 }
 
 // Release drops a claim.
-func (c *Client) Release(resource, agentID string) error {
-	resp, data, err := c.do("POST", "/api/jobs/release", map[string]string{
+func (c *Client) Release(project, resource, agentID string) error {
+	resp, data, err := c.do("POST", "/api/jobs/release", map[string]any{
+		"project":  project,
 		"resource": resource,
 		"agent_id": agentID,
 	}, nil)
@@ -150,22 +154,27 @@ func (c *Client) Release(resource, agentID string) error {
 }
 
 // GetJob checks who holds a resource. Free returns (nil, nil).
-func (c *Client) GetJob(resource string) (*Job, error) {
+func (c *Client) GetJob(project, resource string) (*Job, error) {
 	var out Job
-	resp, data, err := c.do("GET", "/api/jobs/"+resource, nil, &out)
+	u := fmt.Sprintf("/api/jobs/lookup?project=%s&resource=%s", url.QueryEscape(project), url.QueryEscape(resource))
+	resp, data, err := c.do("GET", u, nil, &out)
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("%s: %d: %s", "/api/jobs/"+resource, resp.StatusCode, string(data))
+		return nil, fmt.Errorf("%s: %d: %s", u, resp.StatusCode, string(data))
 	}
 	return &out, nil
 }
 
-// ListJobs returns all active jobs.
-func (c *Client) ListJobs() ([]*Job, error) {
+// ListJobs returns active jobs. Empty project means all projects.
+func (c *Client) ListJobs(project string) ([]*Job, error) {
 	var out []*Job
-	_, _, err := c.do("GET", "/api/jobs", nil, &out)
+	u := "/api/jobs"
+	if project != "" {
+		u += "?project=" + url.QueryEscape(project)
+	}
+	_, _, err := c.do("GET", u, nil, &out)
 	if err != nil {
 		return nil, err
 	}
@@ -183,23 +192,28 @@ func (c *Client) ListAgents() ([]*Agent, error) {
 }
 
 // RemoveJob force-removes a job regardless of holder.
-func (c *Client) RemoveJob(resource string) (bool, error) {
+func (c *Client) RemoveJob(project, resource string) (bool, error) {
 	var out struct {
 		Removed bool `json:"removed"`
 	}
-	_, _, err := c.do("DELETE", "/api/jobs/"+resource, nil, &out)
+	u := fmt.Sprintf("/api/jobs/lookup?project=%s&resource=%s", url.QueryEscape(project), url.QueryEscape(resource))
+	_, _, err := c.do("DELETE", u, nil, &out)
 	if err != nil {
 		return false, err
 	}
 	return out.Removed, nil
 }
 
-// ClearJobs removes all jobs and returns the count.
-func (c *Client) ClearJobs() (int, error) {
+// ClearJobs removes jobs. Empty project means all projects.
+func (c *Client) ClearJobs(project string) (int, error) {
 	var out struct {
 		Cleared int `json:"cleared"`
 	}
-	_, _, err := c.do("POST", "/api/jobs/clear", nil, &out)
+	u := "/api/jobs/clear"
+	if project != "" {
+		u += "?project=" + url.QueryEscape(project)
+	}
+	_, _, err := c.do("POST", u, nil, &out)
 	if err != nil {
 		return 0, err
 	}
@@ -228,6 +242,42 @@ func (c *Client) PruneAgents(maxAge float64) (*PruneResult, error) {
 func (c *Client) ListEvents(limit int) ([]Event, error) {
 	u := fmt.Sprintf("/api/events?limit=%s", strconv.Itoa(limit))
 	var out []Event
+	_, _, err := c.do("GET", u, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Done reports a completed resource claim.
+func (c *Client) Done(project, resource, agentID, note string) (*DoneTask, error) {
+	var out DoneTask
+	_, _, err := c.do("POST", "/api/jobs/done", map[string]any{
+		"project":  project,
+		"resource": resource,
+		"agent_id": agentID,
+		"note":     note,
+	}, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListDone returns recent done tasks. Empty project means all projects.
+func (c *Client) ListDone(project string, limit int) ([]DoneTask, error) {
+	var out []DoneTask
+	u := "/api/done"
+	q := url.Values{}
+	if project != "" {
+		q.Set("project", project)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
 	_, _, err := c.do("GET", u, nil, &out)
 	if err != nil {
 		return nil, err

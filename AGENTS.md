@@ -9,8 +9,8 @@ each other.
 
 ```
 chowkidar/
-  main.go       - CLI entrypoint, subcommand dispatch, flag parsing
-  store.go      - in-memory state (sync.RWMutex) + JSON persistence to .chowkidar/state.json
+  main.go       - CLI entrypoint, subcommand dispatch, flag parsing, daemon mode
+  store.go      - in-memory state (sync.RWMutex) + JSON persistence to ~/.chowkidar/state.json
   server.go     - net/http server, Go 1.22 routing, signal handling, sweeper/persist goroutines
   client.go     - HTTP client used by CLI commands to talk to the server
   dashboard.go  - dark-theme HTML dashboard at GET / (auto-refresh via meta refresh)
@@ -28,26 +28,37 @@ go build -o ck .
 ./ck serve --port 8765
 ```
 
-The server writes `.chowkidar/state.json` and `.chowkidar/endpoint` in the
-cwd (repo-wise). CLI commands auto-discover the server via the endpoint file.
+`ck serve` backgrounds itself by default. It re-executes its own binary with
+`--__daemon`, redirects stdout/stderr to `~/.chowkidar/server.log`, and writes
+the child PID to `~/.chowkidar/pid`. Use `--foreground` or `-f` to block for
+debugging.
 
 ## How it works
 
-One server per repo. The server holds in-memory state guarded by a
-`sync.RWMutex` and persists to `.chowkidar/state.json` every 10s if dirty
+One global server per machine. The server holds in-memory state guarded by a
+`sync.RWMutex` and persists to `~/.chowkidar/state.json` every 10s if dirty
 (and on every mutating call, and on clean shutdown via SIGINT/SIGTERM).
 
-Three data structures:
+Four data structures:
 - **agents** - map[agent_id]*Agent. Registered once, reused across claims.
-- **jobs** - map[resource]*Job. One active job per resource. Keyed by resource
-  name (e.g. "paper-bioprobench"). TTL stored as ExpiresAt but NOT auto-enforced
-  unless `--sweep` is on.
+- **jobs** - map[project+"/"+resource]*Job. One active job per project+resource
+  pair. TTL stored as ExpiresAt but NOT auto-enforced unless `--sweep` is on.
+- **done** - capped slice of DoneTask (last 1000). Records finished work with
+  duration and note.
 - **events** - append-only slice, last 500. Audit log of every claim/release/
-  heartbeat/expire/prune/register.
+  heartbeat/expire/prune/register/done.
 
-Claim logic: if an active job (ExpiresAt > now) exists for the resource and is
-held by a different agent, return 409 conflict. Same agent = renewal. No active
-job = new claim. Expired jobs are treated as free (the check is ExpiresAt > now).
+Project resolution order: `--project` flag > `CHOWKIDAR_PROJECT` env > git root
+basename > cwd basename. Jobs are always keyed by `project/resource`.
+
+Claim logic: if an active job (ExpiresAt > now) exists for the same
+project+resource and is held by a different agent, return 409 conflict. Same
+agent = renewal. No active job = new claim. Expired jobs are treated as free
+(the check is ExpiresAt > now).
+
+`ck done` records a DoneTask. If the caller currently holds the job, it is
+released and DurationSec is computed from ClaimedAt to FinishedAt. If not held,
+the done task is still recorded but duration is 0.
 
 ## Decisions
 
@@ -58,48 +69,58 @@ job = new claim. Expired jobs are treated as free (the check is ExpiresAt > now)
 - **In-memory, not file-locked direct access.** A live server gives us the HTTP
   API and the dashboard for free. File-locking approaches (flock) can't serve a
   web UI and get awkward under concurrent reads.
-- **No auto-expiry by default.** For repo-wise usage where work sessions are
-  short and you want control, auto-expiry is a liability: a long-running agent
-  could have its job yanked mid-task. Manual cleanup (`ck rm`, `ck clear`,
-  `ck prune`) is safer. `--sweep` exists for unattended long runs.
+- **No auto-expiry by default.** For agent work sessions that can be long, auto-
+  expiry is a liability: a running agent could have its job yanked mid-task.
+  Manual cleanup (`ck rm`, `ck clear`, `ck prune`) is safer. `--sweep` exists
+  for unattended long runs.
 - **Advisory enforcement.** The board reports status; it can't stop a rogue
   process from touching a resource. Agents must check before acting. This is
   the right tradeoff: no filesystem hooks, no kernel integration, just a
   convention enforced by agent cooperation.
-- **Repo-wise, not global.** State in `.chowkidar/` in the cwd, endpoint file
-  for discovery. Each repo is independent. No cross-repo interference, no
-  global daemon.
+- **Global, not repo-wise.** State in `~/.chowkidar/` and a fixed default URL
+  means one server serves all projects. Agents from any repo talk to the same
+  server. Project scoping prevents `paper-foo` in repo A from colliding with
+  `paper-foo` in repo B.
+- **Daemon via re-execution with Setpgid.** Go has no fork. Re-exec avoids
+  double-start and lets the child survive terminal close. Setpgid prevents the
+  child from receiving SIGHUP when the parent's pty closes.
 
 ## Gotchas
 
-- The server must be started from the repo root. The cwd determines where
-  `.chowkidar/` is created. Starting from the wrong dir creates state in the
-  wrong place.
-- Endpoint file (`.chowkidar/endpoint`) is removed on clean shutdown. If the
-  server crashes or is killed with SIGKILL, the file lingers and CLI commands
-  will try to connect to a dead server. Delete it manually or just restart
-  `ck serve` (it overwrites the file).
+- `ck serve` backgrounds by default. Use `ck serve --foreground` if you want
+  logs in the terminal.
+- Daemon stdout/stderr goes to `~/.chowkidar/server.log`, not the terminal.
+- The PID file at `~/.chowkidar/pid` is removed on clean shutdown. If the
+  server crashes or is killed with SIGKILL, the file lingers. `ck serve status`
+  checks both PID liveness and health, so stale PIDs are reported as "not
+  running".
 - Events are capped at 500. Old events are dropped silently. This is enough for
   an audit trail during a work session but not for long-term history.
-- `ck clear` removes all jobs but does not touch agents. Use `ck prune` to
+- Done tasks are capped at 1000. Oldest entries are trimmed.
+- `ck clear` removes jobs but does not touch agents. Use `ck prune` to
   clean up idle agents separately.
 - TTL on jobs is stored but not enforced without `--sweep`. A job with a 60s
   TTL will sit forever if sweep is off and nobody releases it. Use `ck rm`
   for stuck jobs.
+- Project auto-detection runs `git rev-parse --show-toplevel`. In a directory
+  that is not inside a git repo, it falls back to the cwd basename.
 
 ## Testing it manually
 
 ```
 mkdir -p /tmp/ck-test && cd /tmp/ck-test
-ck serve --port 8765 &
+git init .                      # optional, gives project "ck-test"
+ck serve --port 8765
 ck claim foo --as bot1 --ttl 600
 ck who foo
-ck claim foo --as bot2        # BUSY, exit 1
+ck claim foo --as bot2          # BUSY, exit 1
+ck done foo --as bot1 --note "finished"
+ck history
 ck release foo --as bot1
-ck rm foo                      # force remove
-ck clear                       # remove all jobs
-ck prune --max-age 0           # prune all idle agents
-kill %1
+ck rm foo                       # force remove if still held
+ck clear                        # remove all jobs
+ck prune --max-age 0            # prune all idle agents
+ck serve stop
 ```
 
 ## Publishing

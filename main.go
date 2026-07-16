@@ -6,8 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 )
@@ -52,11 +55,24 @@ func expandPath(p string) string {
 	return p
 }
 
+// chowkidarDir returns ~/.chowkidar, creating it if needed.
+func chowkidarDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	dir := filepath.Join(home, ".chowkidar")
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+func pidFile() string { return filepath.Join(chowkidarDir(), "pid") }
+func logFile() string { return filepath.Join(chowkidarDir(), "server.log") }
+
 // resolveServerURL implements endpoint discovery resolution order:
 // 1. explicit flag value (non-empty)
 // 2. CHOWKIDAR_URL env var
-// 3. .chowkidar/endpoint file in cwd
-// 4. default http://127.0.0.1:8765
+// 3. default http://127.0.0.1:8765
 func resolveServerURL(explicitFlag string) string {
 	if explicitFlag != "" {
 		return explicitFlag
@@ -64,46 +80,119 @@ func resolveServerURL(explicitFlag string) string {
 	if v := os.Getenv("CHOWKIDAR_URL"); v != "" {
 		return v
 	}
-	if data, err := os.ReadFile(".chowkidar/endpoint"); err == nil {
-		url := strings.TrimSpace(string(data))
-		if url != "" {
-			return url
+	return "http://127.0.0.1:8765"
+}
+
+// detectProject finds the project name for the current directory.
+// Resolution: --project flag > CHOWKIDAR_PROJECT env > git root basename > cwd basename.
+func detectProject(explicitFlag string) string {
+	if explicitFlag != "" {
+		return explicitFlag
+	}
+	if v := os.Getenv("CHOWKIDAR_PROJECT"); v != "" {
+		return v
+	}
+	if out, err := exec.Command("git", "rev-parse", "--show-toplevel").Output(); err == nil {
+		root := strings.TrimSpace(string(out))
+		if root != "" {
+			return filepath.Base(root)
 		}
 	}
-	return "http://127.0.0.1:8765"
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "unknown"
+	}
+	return filepath.Base(cwd)
+}
+
+// readPID reads the pid file if it exists.
+func readPID() (int, bool) {
+	data, err := os.ReadFile(pidFile())
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return 0, false
+	}
+	return pid, true
+}
+
+// pidAlive reports whether a process is running.
+func pidAlive(pid int) bool {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return proc.Signal(syscall.Signal(0)) == nil
+}
+
+// healthCheck hits the health endpoint.
+func healthCheck(url string) bool {
+	c := NewClient(url)
+	resp, _, err := c.do("GET", "/api/health", nil, nil)
+	return err == nil && resp != nil && resp.StatusCode == 200
+}
+
+// waitForHealth polls the health endpoint until it succeeds or timeout.
+func waitForHealth(url string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if healthCheck(url) {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
+}
+
+// waitForExit polls until the pid is gone or timeout.
+func waitForExit(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !pidAlive(pid) {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
 }
 
 func cmdRm(args []string) {
 	fs := flag.NewFlagSet("rm", flag.ExitOnError)
+	project := fs.String("project", "", "project name")
 	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
 	*server = resolveServerURL(*server)
+	*project = detectProject(*project)
 
 	if len(pos) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ck rm <resource>")
 		os.Exit(2)
 	}
 	c := NewClient(*server)
-	removed, err := c.RemoveJob(pos[0])
+	removed, err := c.RemoveJob(*project, pos[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 	if removed {
-		fmt.Println("removed:", pos[0])
+		fmt.Println("removed:", *project+"/"+pos[0])
 	} else {
-		fmt.Println("not found:", pos[0])
+		fmt.Println("not found:", *project+"/"+pos[0])
 	}
 }
 
 func cmdClear(args []string) {
 	fs := flag.NewFlagSet("clear", flag.ExitOnError)
+	project := fs.String("project", "", "project name (clear all if empty)")
 	server := fs.String("server", "", "server URL")
 	_, _ = parseCommand(fs, args)
 	*server = resolveServerURL(*server)
+	*project = detectProject(*project)
 
 	c := NewClient(*server)
-	n, err := c.ClearJobs()
+	n, err := c.ClearJobs(*project)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -126,7 +215,7 @@ func cmdPrune(args []string) {
 	}
 	fmt.Printf("pruned: %d agents\n", result.Pruned)
 	for _, id := range result.Agents {
-		fmt.Println(" ", id)
+		fmt.Println("  ", id)
 	}
 }
 
@@ -144,33 +233,44 @@ func usage() string {
 
 Subcommands:
   serve [--host 127.0.0.1] [--port 8765] [--db PATH] [--sweep] [--max-age 1800]
-        Start the registry server. --sweep enables auto-expiry (off by default).
+        Start the daemon. Use --foreground (or -f) to block for debugging.
+  serve status
+        Check if the daemon is running.
+  serve stop
+        Stop the daemon.
+  serve restart
+        Stop if running, then start again.
   register <agent_id> [--label ...] [--server URL]
         Register an agent.
-  claim <resource> [--as <agent_id>] [--ttl 600] [--server URL]
+  claim <resource> [--as <agent_id>] [--ttl 600] [--project X] [--server URL]
         Try to claim a resource. Exits 1 if busy.
-  heartbeat <resource> --as <agent_id> [--ttl 600] [--server URL]
+  heartbeat <resource> --as <agent_id> [--ttl 600] [--project X] [--server URL]
         Renew a claim.
-  release <resource> --as <agent_id> [--server URL]
+  release <resource> --as <agent_id> [--project X] [--server URL]
         Release a claim.
-  who <resource> [--server URL]
+  done <resource> --as <agent_id> [--note "..."] [--project X] [--server URL]
+        Mark a resource as finished. Releases it if held.
+  who <resource> [--project X] [--server URL]
         Show who holds a resource, or "free".
-  ls [--server URL]
-        List active jobs.
+  ls [--project X] [--server URL]
+        List active jobs. No --project shows all projects.
+  history [--project X] [--limit 50] [--server URL]
+        Show recently completed tasks.
   agents [--server URL]
         List registered agents.
   events [--limit 100] [--server URL]
         Show recent event log.
-  rm <resource> [--server URL]
+  rm <resource> [--project X] [--server URL]
         Force-remove a job regardless of holder.
-  clear [--server URL]
-        Remove all jobs.
+  clear [--project X] [--server URL]
+        Remove all jobs, or only jobs in a project.
   prune [--max-age 1800] [--server URL]
         Manually prune idle agents.
 
 Config:
-  CHOWKIDAR_URL   Server URL (default http://127.0.0.1:8765).
-  .chowkidar/endpoint  Auto-discovered server URL (written by serve).
+  CHOWKIDAR_URL     Server URL (default http://127.0.0.1:8765).
+  CHOWKIDAR_PROJECT Override auto-detected project name.
+  --project X       Override project for a single command.
 `
 }
 
@@ -197,10 +297,14 @@ func main() {
 		cmdHeartbeat(os.Args[2:])
 	case "release":
 		cmdRelease(os.Args[2:])
+	case "done":
+		cmdDone(os.Args[2:])
 	case "who":
 		cmdWho(os.Args[2:])
 	case "ls":
 		cmdList(os.Args[2:])
+	case "history":
+		cmdHistory(os.Args[2:])
 	case "agents":
 		cmdAgents(os.Args[2:])
 	case "events":
@@ -218,13 +322,37 @@ func main() {
 }
 
 func cmdServe(args []string) {
+	// Special-case sub-subcommands before flag parsing.
+	if len(args) > 0 {
+		switch args[0] {
+		case "stop":
+			cmdServeStop()
+			return
+		case "status":
+			cmdServeStatus()
+			return
+		case "restart":
+			cmdServeRestart()
+			return
+		}
+	}
+
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	host := fs.String("host", "127.0.0.1", "listen host")
 	port := fs.Int("port", defaultPort, "listen port")
-	db := fs.String("db", ".chowkidar/state.json", "state file path (relative to cwd)")
+	db := fs.String("db", defaultDBPath(), "state file path")
 	sweep := fs.Bool("sweep", false, "enable auto-expiry sweeper goroutine")
 	maxAge := fs.Float64("max-age", 1800, "max agent idle age in seconds (only with --sweep)")
-	_, _ = parseCommand(fs, args)
+	foreground := fs.Bool("foreground", false, "run in foreground (do not daemonize)")
+	f := fs.Bool("f", false, "shorthand for --foreground")
+	daemon := fs.Bool("__daemon", false, "internal: run as daemon child")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(2)
+	}
+	if *f {
+		*foreground = true
+	}
 
 	cfg := ServerConfig{
 		Host:   *host,
@@ -233,10 +361,120 @@ func cmdServe(args []string) {
 		MaxAge: *maxAge,
 		Sweep:  *sweep,
 	}
-	if err := RunServer(cfg); err != nil {
-		fmt.Fprintln(os.Stderr, "server error:", err)
+
+	if *daemon {
+		cfg.PidFile = pidFile()
+		// Redirect stdio to log file so the daemon child is detached from terminal.
+		_ = os.MkdirAll(chowkidarDir(), 0o755)
+		logF, err := os.OpenFile(logFile(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err == nil {
+			os.Stdin, _ = os.Open(os.DevNull)
+			os.Stdout = logF
+			os.Stderr = logF
+		}
+		if err := RunServer(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "server error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *foreground {
+		if err := RunServer(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "server error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// Daemon start path.
+	url := fmt.Sprintf("http://%s:%d", *host, *port)
+	if pid, ok := readPID(); ok && pidAlive(pid) && healthCheck(url) {
+		fmt.Printf("chowkidar already running (pid %d)\n", pid)
+		return
+	}
+
+	// Re-execute self as daemon child.
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: cannot find executable:", err)
 		os.Exit(1)
 	}
+	exe, _ = filepath.EvalSymlinks(exe)
+
+	childArgs := []string{
+		exe,
+		"serve",
+		"--__daemon",
+		"--host", *host,
+		"--port", strconv.Itoa(*port),
+		"--db", *db,
+	}
+	if *sweep {
+		childArgs = append(childArgs, "--sweep")
+	}
+	if *maxAge != 1800 {
+		childArgs = append(childArgs, "--max-age", strconv.FormatFloat(*maxAge, 'f', -1, 64))
+	}
+
+	cmd := exec.Command(exe, childArgs[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "error: failed to start daemon:", err)
+		os.Exit(1)
+	}
+
+	pid := cmd.Process.Pid
+	_ = os.WriteFile(pidFile(), []byte(strconv.Itoa(pid)+"\n"), 0o644)
+
+	if !waitForHealth(url, 2*time.Second) {
+		fmt.Fprintln(os.Stderr, "error: daemon did not become healthy")
+		_ = cmd.Process.Kill()
+		_ = os.Remove(pidFile())
+		os.Exit(1)
+	}
+
+	fmt.Printf("chowkidar started on %s (pid %d)\n", url, pid)
+}
+
+func cmdServeStop() {
+	pid, ok := readPID()
+	if !ok || !pidAlive(pid) {
+		if ok {
+			_ = os.Remove(pidFile())
+		}
+		fmt.Println("chowkidar not running")
+		return
+	}
+
+	proc, _ := os.FindProcess(pid)
+	if proc != nil {
+		_ = proc.Signal(syscall.SIGTERM)
+	}
+
+	if waitForExit(pid, 5*time.Second) {
+		fmt.Printf("chowkidar stopped (pid %d)\n", pid)
+	} else {
+		_ = proc.Kill()
+		_ = waitForExit(pid, 1*time.Second)
+		fmt.Printf("chowkidar stopped (pid %d)\n", pid)
+	}
+	_ = os.Remove(pidFile())
+}
+
+func cmdServeStatus() {
+	pid, ok := readPID()
+	url := resolveServerURL("")
+	if !ok || !pidAlive(pid) || !healthCheck(url) {
+		fmt.Println("chowkidar not running")
+		return
+	}
+	fmt.Printf("chowkidar running (pid %d) at %s\n", pid, url)
+}
+
+func cmdServeRestart() {
+	cmdServeStop()
+	cmdServe([]string{})
 }
 
 func cmdRegister(args []string) {
@@ -263,9 +501,11 @@ func cmdClaim(args []string) {
 	fs := flag.NewFlagSet("claim", flag.ExitOnError)
 	as := fs.String("as", "", "agent id")
 	ttl := fs.Float64("ttl", 600, "claim TTL in seconds")
+	project := fs.String("project", "", "project name")
 	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
 	*server = resolveServerURL(*server)
+	*project = detectProject(*project)
 
 	if len(pos) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ck claim <resource> [--as <agent_id>] [--ttl 600]")
@@ -288,7 +528,7 @@ func cmdClaim(args []string) {
 			os.Exit(1)
 		}
 	}
-	job, err := c.Claim(resource, *as, *ttl)
+	job, err := c.Claim(*project, resource, *as, *ttl)
 	if err != nil {
 		var ce *ConflictError
 		if ok := errorAs(err, &ce); ok {
@@ -311,7 +551,7 @@ func cmdClaim(args []string) {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-	fmt.Println("claimed:", job.Resource)
+	fmt.Println("claimed:", job.Project+"/"+job.Resource)
 }
 
 // errorAs checks if err matches target using type assertions.
@@ -331,16 +571,18 @@ func cmdHeartbeat(args []string) {
 	fs := flag.NewFlagSet("heartbeat", flag.ExitOnError)
 	as := fs.String("as", "", "agent id")
 	ttl := fs.Float64("ttl", 600, "heartbeat TTL in seconds")
+	project := fs.String("project", "", "project name")
 	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
 	*server = resolveServerURL(*server)
+	*project = detectProject(*project)
 
 	if len(pos) < 1 || *as == "" {
 		fmt.Fprintln(os.Stderr, "usage: ck heartbeat <resource> --as <agent_id>")
 		os.Exit(2)
 	}
 	c := NewClient(*server)
-	if _, err := c.Heartbeat(pos[0], *as, *ttl); err != nil {
+	if _, err := c.Heartbeat(*project, pos[0], *as, *ttl); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -350,34 +592,74 @@ func cmdHeartbeat(args []string) {
 func cmdRelease(args []string) {
 	fs := flag.NewFlagSet("release", flag.ExitOnError)
 	as := fs.String("as", "", "agent id")
+	project := fs.String("project", "", "project name")
 	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
 	*server = resolveServerURL(*server)
+	*project = detectProject(*project)
 
 	if len(pos) < 1 || *as == "" {
 		fmt.Fprintln(os.Stderr, "usage: ck release <resource> --as <agent_id>")
 		os.Exit(2)
 	}
 	c := NewClient(*server)
-	if err := c.Release(pos[0], *as); err != nil {
+	if err := c.Release(*project, pos[0], *as); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 	fmt.Println("released")
 }
 
+func cmdDone(args []string) {
+	fs := flag.NewFlagSet("done", flag.ExitOnError)
+	as := fs.String("as", "", "agent id")
+	project := fs.String("project", "", "project name")
+	server := fs.String("server", "", "server URL")
+	note := fs.String("note", "", "completion note")
+	pos, _ := parseCommand(fs, args)
+	*server = resolveServerURL(*server)
+	*project = detectProject(*project)
+
+	if len(pos) < 1 || *as == "" {
+		fmt.Fprintln(os.Stderr, "usage: ck done <resource> --as <agent_id> [--note \"...\"]")
+		os.Exit(2)
+	}
+	resource := pos[0]
+
+	c := NewClient(*server)
+	done, err := c.Done(*project, resource, *as, *note)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	line := fmt.Sprintf("done: %s/%s", done.Project, done.Resource)
+	if done.DurationSec > 0 {
+		d := time.Duration(done.DurationSec * float64(time.Second))
+		mins := int(d.Minutes())
+		secs := int(d.Seconds()) % 60
+		if mins > 0 {
+			line += fmt.Sprintf(" (took %dm %ds)", mins, secs)
+		} else {
+			line += fmt.Sprintf(" (took %ds)", secs)
+		}
+	}
+	fmt.Println(line)
+}
+
 func cmdWho(args []string) {
 	fs := flag.NewFlagSet("who", flag.ExitOnError)
+	project := fs.String("project", "", "project name")
 	server := fs.String("server", "", "server URL")
 	pos, _ := parseCommand(fs, args)
 	*server = resolveServerURL(*server)
+	*project = detectProject(*project)
 
 	if len(pos) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ck who <resource>")
 		os.Exit(2)
 	}
 	c := NewClient(*server)
-	job, err := c.GetJob(pos[0])
+	job, err := c.GetJob(*project, pos[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -395,20 +677,21 @@ func cmdWho(args []string) {
 		}
 	}
 	if label != "" {
-		fmt.Printf("held by %s (%s), claimed %s, expires in %s\n", job.AgentID, label, relTime(job.ClaimedAt), relFuture(job.ExpiresAt))
+		fmt.Printf("held by %s (%s) in %s, claimed %s, expires in %s\n", job.AgentID, label, job.Project, relTime(job.ClaimedAt), relFuture(job.ExpiresAt))
 	} else {
-		fmt.Printf("held by %s, claimed %s, expires in %s\n", job.AgentID, relTime(job.ClaimedAt), relFuture(job.ExpiresAt))
+		fmt.Printf("held by %s in %s, claimed %s, expires in %s\n", job.AgentID, job.Project, relTime(job.ClaimedAt), relFuture(job.ExpiresAt))
 	}
 }
 
 func cmdList(args []string) {
 	fs := flag.NewFlagSet("ls", flag.ExitOnError)
+	project := fs.String("project", "", "project name (all if empty)")
 	server := fs.String("server", "", "server URL")
 	_, _ = parseCommand(fs, args)
 	*server = resolveServerURL(*server)
 
 	c := NewClient(*server)
-	jobs, err := c.ListJobs()
+	jobs, err := c.ListJobs(*project)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -425,13 +708,41 @@ func cmdList(args []string) {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "RESOURCE\tHOLDER\tCLAIMED\tEXPIRES")
+	fmt.Fprintln(w, "PROJECT\tRESOURCE\tHOLDER\tCLAIMED\tEXPIRES")
 	for _, j := range jobs {
 		holder := j.AgentID
 		if l := labels[j.AgentID]; l != "" {
 			holder += fmt.Sprintf(" (%s)", l)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", j.Resource, holder, relTime(j.ClaimedAt), relFuture(j.ExpiresAt))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", j.Project, j.Resource, holder, relTime(j.ClaimedAt), relFuture(j.ExpiresAt))
+	}
+	w.Flush()
+}
+
+func cmdHistory(args []string) {
+	fs := flag.NewFlagSet("history", flag.ExitOnError)
+	project := fs.String("project", "", "project name")
+	limit := fs.Int("limit", 50, "max entries")
+	server := fs.String("server", "", "server URL")
+	_, _ = parseCommand(fs, args)
+	*server = resolveServerURL(*server)
+	*project = detectProject(*project)
+
+	c := NewClient(*server)
+	done, err := c.ListDone(*project, *limit)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	if len(done) == 0 {
+		fmt.Println("(no completed tasks)")
+		return
+	}
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "PROJECT\tRESOURCE\tAGENT\tFINISHED\tDURATION\tNOTE")
+	for _, d := range done {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", d.Project, d.Resource, d.AgentID, relTime(d.FinishedAt), formatDuration(d.DurationSec), d.Note)
 	}
 	w.Flush()
 }
@@ -485,4 +796,13 @@ func cmdEvents(args []string) {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", relTime(e.TS), e.Kind, e.AgentID, e.Resource)
 	}
 	w.Flush()
+}
+
+// defaultDBPath returns ~/.chowkidar/state.json.
+func defaultDBPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	return filepath.Join(home, ".chowkidar", "state.json")
 }
